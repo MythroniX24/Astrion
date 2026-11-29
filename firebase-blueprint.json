@@ -1,0 +1,141 @@
+{
+  "entities": {
+    "PilotProfile": {
+      "title": "PilotProfile",
+      "description": "Private pilot progression, credits, XP, owned ships, equipped cosmetics, and career statistics.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Firebase Auth UID of the pilot."
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\- ]+$",
+          "description": "Pilot display callsign."
+        },
+        "xp": {
+          "type": "number",
+          "description": "Total accumulated pilot experience points."
+        },
+        "credits": {
+          "type": "number",
+          "description": "Spendable in-game credits for unlocking ships and liveries."
+        },
+        "selectedShipId": {
+          "type": "string",
+          "enum": ["vanguard", "valkyrie", "titan", "phantom"],
+          "description": "Currently active ship hull identifier."
+        },
+        "selectedLiveryId": {
+          "type": "string",
+          "enum": ["astrion-cobalt", "solar-vanguard", "obsidian-gold", "crimson-raider", "arctic-ghost"],
+          "description": "Currently active ship livery identifier."
+        },
+        "unlockedShips": {
+          "type": "array",
+          "description": "Bounded list of unlocked ship IDs (max 8)."
+        },
+        "unlockedLiveries": {
+          "type": "array",
+          "description": "Bounded list of unlocked livery IDs (max 12)."
+        },
+        "discoveredLocations": {
+          "type": "array",
+          "description": "Bounded list of discovered planets and stations (max 32)."
+        },
+        "kills": {
+          "type": "number",
+          "description": "Total combat eliminations."
+        },
+        "deaths": {
+          "type": "number",
+          "description": "Total hull losses."
+        },
+        "matchesPlayed": {
+          "type": "number",
+          "description": "Total arena matches completed."
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp when pilot profile was created."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last profile update."
+        }
+      },
+      "required": [
+        "uid",
+        "callsign",
+        "xp",
+        "credits",
+        "selectedShipId",
+        "selectedLiveryId",
+        "unlockedShips",
+        "unlockedLiveries",
+        "discoveredLocations",
+        "kills",
+        "deaths",
+        "matchesPlayed",
+        "createdAt",
+        "updatedAt"
+      ]
+    },
+    "LeaderboardEntry": {
+      "title": "LeaderboardEntry",
+      "description": "Public pilot leaderboard entry containing non-PII combat and exploration stats.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$",
+          "description": "Owner Firebase Auth UID."
+        },
+        "callsign": {
+          "type": "string",
+          "minLength": 2,
+          "maxLength": 24,
+          "pattern": "^[a-zA-Z0-9_\\- ]+$",
+          "description": "Public pilot callsign."
+        },
+        "xp": {
+          "type": "number",
+          "description": "Total pilot XP."
+        },
+        "kills": {
+          "type": "number",
+          "description": "Total combat eliminations."
+        },
+        "shipId": {
+          "type": "string",
+          "enum": ["vanguard", "valkyrie", "titan", "phantom"],
+          "description": "Equipped ship hull."
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time",
+          "description": "Server timestamp of last leaderboard sync."
+        }
+      },
+      "required": ["uid", "callsign", "xp", "kills", "shipId", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/pilots/{uid}": {
+      "schema": { "$ref": "#/entities/PilotProfile" },
+      "description": "Private pilot progression record strictly owned by uid."
+    },
+    "/leaderboard/{uid}": {
+      "schema": { "$ref": "#/entities/LeaderboardEntry" },
+      "description": "Public non-PII pilot leaderboard entry owned and updated by uid."
+    }
+  }
+}

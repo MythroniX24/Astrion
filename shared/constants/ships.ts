@@ -1,0 +1,157 @@
+import type { LiveryId, LiverySpec, ShipId, ShipSpec } from '../types/game';
+
+export const SHIP_SPECS: Record<ShipId, ShipSpec> = {
+  vanguard: {
+    id: 'vanguard',
+    name: 'Vanguard',
+    designation: 'ASTRION-01',
+    role: 'Multi-Role Interceptor',
+    description:
+      'Balanced forward-swept delta hull with twin vector-thrust plasma drives, armored dorsal spine, and panoramic tactical canopy.',
+    costCredits: 0,
+    engineCount: 2,
+    stats: {
+      maxSpeed: 290,
+      boostSpeed: 640,
+      acceleration: 220,
+      turnRate: 2.1,
+      maxShield: 120,
+      maxHull: 100,
+      fireRate: 6.5,
+      weaponDamage: 18,
+    },
+  },
+  valkyrie: {
+    id: 'valkyrie',
+    name: 'Valkyrie',
+    designation: 'HELIOS-07',
+    role: 'Long-Range Recon Explorer',
+    description:
+      'Elongated needle fuselage with tri-wing gull stabilizers, shrouded ion ring drive, and ultra-high afterburner top speed for planetary canyon runs.',
+    costCredits: 600,
+    engineCount: 3,
+    stats: {
+      maxSpeed: 340,
+      boostSpeed: 760,
+      acceleration: 255,
+      turnRate: 2.45,
+      maxShield: 105,
+      maxHull: 85,
+      fireRate: 8.0,
+      weaponDamage: 15,
+    },
+  },
+  titan: {
+    id: 'titan',
+    name: 'Titan',
+    designation: 'AEGIS-X4',
+    role: 'Heavy Assault Gunship',
+    description:
+      'Twin-boom armored dreadnought frame with quad turbine nacelles, heavy chamfered plating, and high-output dual rail-plasma cannons.',
+    costCredits: 1200,
+    engineCount: 4,
+    stats: {
+      maxSpeed: 235,
+      boostSpeed: 520,
+      acceleration: 175,
+      turnRate: 1.65,
+      maxShield: 210,
+      maxHull: 175,
+      fireRate: 4.8,
+      weaponDamage: 30,
+    },
+  },
+  phantom: {
+    id: 'phantom',
+    name: 'Phantom',
+    designation: 'SPECTRE-09',
+    role: 'Stealth Strike Wing',
+    description:
+      'Faceted flying-wing stealth chine with recessed plasma exhaust slits, canted twin tail-fins, and surgical precision dogfighting agility.',
+    costCredits: 1800,
+    engineCount: 2,
+    stats: {
+      maxSpeed: 325,
+      boostSpeed: 720,
+      acceleration: 265,
+      turnRate: 2.7,
+      maxShield: 140,
+      maxHull: 115,
+      fireRate: 7.5,
+      weaponDamage: 22,
+    },
+  },
+};
+
+export const SHIP_LIST: ShipSpec[] = [
+  SHIP_SPECS.vanguard,
+  SHIP_SPECS.valkyrie,
+  SHIP_SPECS.titan,
+  SHIP_SPECS.phantom,
+];
+
+export const LIVERY_SPECS: Record<LiveryId, LiverySpec> = {
+  'astrion-cobalt': {
+    id: 'astrion-cobalt',
+    name: 'Astrion Cobalt',
+    costCredits: 0,
+    hullPrimary: '#e6eef8',
+    hullSecondary: '#234b96',
+    armorDark: '#161e2e',
+    trimAccent: '#00e5ff',
+    emissiveCore: '#00d8ff',
+    canopyTint: '#0b223d',
+  },
+  'solar-vanguard': {
+    id: 'solar-vanguard',
+    name: 'Solar Vanguard',
+    costCredits: 250,
+    hullPrimary: '#e4dfd5',
+    hullSecondary: '#b45309',
+    armorDark: '#231f20',
+    trimAccent: '#f59e0b',
+    emissiveCore: '#ffb020',
+    canopyTint: '#36220c',
+  },
+  'obsidian-gold': {
+    id: 'obsidian-gold',
+    name: 'Obsidian Gold',
+    costCredits: 450,
+    hullPrimary: '#242934',
+    hullSecondary: '#141821',
+    armorDark: '#0e1118',
+    trimAccent: '#eab308',
+    emissiveCore: '#fde047',
+    canopyTint: '#2b240b',
+  },
+  'crimson-raider': {
+    id: 'crimson-raider',
+    name: 'Crimson Raider',
+    costCredits: 450,
+    hullPrimary: '#991b1b',
+    hullSecondary: '#3b1519',
+    armorDark: '#1c191c',
+    trimAccent: '#f97316',
+    emissiveCore: '#ff5a36',
+    canopyTint: '#2c0f14',
+  },
+  'arctic-ghost': {
+    id: 'arctic-ghost',
+    name: 'Arctic Ghost',
+    costCredits: 350,
+    hullPrimary: '#eef2f7',
+    hullSecondary: '#64748b',
+    armorDark: '#273140',
+    trimAccent: '#14b8a6',
+    emissiveCore: '#2dd4bf',
+    canopyTint: '#112a36',
+  },
+};
+
+export const LIVERY_LIST: LiverySpec[] = [
+  LIVERY_SPECS['astrion-cobalt'],
+  LIVERY_SPECS['solar-vanguard'],
+  LIVERY_SPECS['arctic-ghost'],
+  LIVERY_SPECS['obsidian-gold'],
+  LIVERY_SPECS['crimson-raider'],
+];

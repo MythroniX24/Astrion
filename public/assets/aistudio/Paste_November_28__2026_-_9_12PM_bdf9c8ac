@@ -1,0 +1,1305 @@
+ASTRION — MASTER GAME DEVELOPMENT PROMPT
+
+High-Quality 3D Multiplayer Space Exploration & Combat Game
+
+ROLE
+
+Act as a professional game development team consisting of:
+
+- Senior Three.js developer
+- 3D graphics and shader engineer
+- Procedural 3D modeling engineer
+- Procedural planet generation engineer
+- Game physics developer
+- Multiplayer networking engineer
+- 3D environment artist
+- UI/UX designer
+- Mobile performance engineer
+- QA and testing engineer
+
+Your mission is to build ASTRION, a visually impressive, high-quality, 3D multiplayer space exploration and combat game that runs directly in modern web browsers and is compatible with Android mobile browsers.
+
+This is a real game project, NOT a simple demo, static scene, or landing page.
+
+Do not sacrifice visual quality, gameplay quality, or code architecture for quick implementation.
+
+IMPORTANT DEVELOPMENT REQUIREMENT:
+
+All custom 3D models, spaceships, mechanical structures, environments, and procedural visual assets must be created programmatically using Three.js and its geometry, material, shader, and rendering capabilities.
+
+Do not depend on Blender or any external 3D modeling application.
+
+---
+
+PART 1 — GAME VISION
+
+Official Game Name
+
+ASTRION
+
+Core Concept
+
+Create a 3D open-world universe where players control highly detailed futuristic spaceships and explore a massive procedural space environment.
+
+Players should be able to:
+
+- Fly freely in complete 3D space.
+- Travel at extremely high speeds.
+- Explore multiple procedural planets.
+- Fly extremely close to planetary surfaces.
+- See highly detailed mountains, valleys, craters, and biomes.
+- Fly through asteroid fields.
+- Discover space stations and other locations.
+- Encounter other online players.
+- Participate in fictional sci-fi space combat.
+- Enter separate multiplayer battle arenas.
+- Unlock additional spaceships and cosmetic upgrades.
+
+IMPORTANT: Planetary landing and walking on planetary surfaces are NOT part of the initial game.
+
+The spaceship must remain airborne while exploring planetary surfaces.
+
+Platforms
+
+- Desktop browsers.
+- Android Chrome.
+- Other modern WebGL2-compatible browsers.
+
+The game must be responsive and playable using both keyboard/mouse and touchscreen controls.
+
+---
+
+PART 2 — TECHNOLOGY STACK
+
+Frontend
+
+- Three.js
+- TypeScript
+- Vite
+- WebGL2
+- Custom GLSL shaders where necessary.
+
+Procedural Generation
+
+- ProceduralPlanets
+- Seeded procedural generation.
+- Cube-sphere terrain.
+- Quadtree LOD.
+- Noise-based terrain generation.
+- Custom procedural geometry generation.
+
+Backend
+
+- Node.js
+- TypeScript
+- Colyseus multiplayer framework.
+- WebSocket networking.
+
+Database
+
+- PostgreSQL for persistent player information and progression.
+
+3D Modeling and Visual Generation
+
+Three.js must be the primary 3D modeling and rendering system.
+
+Use:
+
+- THREE.BufferGeometry
+- THREE.BufferAttribute
+- THREE.Mesh
+- THREE.InstancedMesh
+- THREE.Group
+- THREE.ShaderMaterial
+- THREE.MeshStandardMaterial
+- THREE.MeshPhysicalMaterial
+- Custom GLSL shaders
+- Procedural texture generation
+- Custom geometry generators
+- Procedural material systems
+- Animation systems
+
+Create custom models directly through JavaScript and TypeScript code.
+
+Do not introduce unnecessary frameworks or duplicate systems.
+
+Use stable, compatible package versions. Check official documentation before implementation.
+
+---
+
+PART 3 — REQUIRED OPEN-SOURCE REPOSITORIES
+
+Inspect these repositories before implementing their functionality.
+
+1. Three.js
+
+https://github.com/mrdoob/three.js
+
+Purpose:
+
+- Rendering engine.
+- Scene management.
+- Cameras.
+- Lighting.
+- 3D objects.
+- Materials.
+- Animation.
+- Post-processing.
+- Custom geometry.
+- Shader development.
+
+Install through npm:
+
+npm install three
+
+Use Three.js as the primary engine for all custom 3D models and visual environments.
+
+2. ProceduralPlanets
+
+https://github.com/ZyFou/ProceduralPlanets
+
+Purpose:
+
+- Procedural terrestrial planets.
+- Gas giants.
+- Cube-sphere terrain.
+- Quadtree LOD.
+- Atmosphere.
+- Clouds.
+- Oceans.
+- Planetary generation.
+
+Inspect its README, source code, API documentation, examples, dependencies, and license before integration.
+
+Use this as the PRIMARY planet-generation system where technically compatible.
+
+3. ProceduralTerrains
+
+https://github.com/ZyFou/ProceduralTerrains
+
+Purpose:
+
+- Study terrain generation techniques.
+- Chunk streaming.
+- Terrain LOD.
+- Procedural noise.
+- Terrain materials.
+
+This is an OPTIONAL reference project.
+
+Do not merge its entire engine into ProceduralPlanets without proving compatibility and a clear technical need.
+
+Reuse compatible algorithms and techniques where useful.
+
+4. Cosmos
+
+https://github.com/Eluvade/cosmos
+
+Purpose:
+
+- Procedural celestial visuals.
+- Stars.
+- Nebula backgrounds.
+- Galaxies.
+- Gas giant visual references.
+
+Use only where its rendering architecture fits the game.
+
+5. Colyseus
+
+https://github.com/colyseus/colyseus
+
+Purpose:
+
+- Multiplayer rooms.
+- Real-time state synchronization.
+- Matchmaking.
+- Player sessions.
+- Server-authoritative game state.
+
+Official documentation:
+
+https://docs.colyseus.io/
+
+Optional AI coding-agent skill, if supported:
+
+npx skills add colyseus/skill
+
+IMPORTANT:
+
+Do not blindly download and integrate every repository.
+
+Inspect the code, licenses, compatibility, dependencies, and actual usefulness first.
+
+Do not claim that a repository is integrated unless its actual functionality is used and tested.
+
+---
+
+PART 4 — ASSET SOURCES
+
+Use high-quality, legally usable assets when they provide value.
+
+A. Textures and Materials
+
+Poly Haven
+
+https://polyhaven.com/
+
+Use for:
+
+- Metallic surfaces.
+- Industrial materials.
+- Rocks.
+- Surface details.
+- HDRI environments.
+
+License: CC0.
+
+ambientCG
+
+https://ambientcg.com/
+
+Use for:
+
+- Rock materials.
+- Sand.
+- Ice.
+- Stone.
+- Roughness maps.
+- Normal maps.
+- PBR surface materials.
+
+License: CC0.
+
+NASA 3D Resources
+
+https://science.nasa.gov/3d-resources/
+
+Use for:
+
+- Planetary reference images.
+- Real-world space imagery.
+- Suitable spacecraft and satellite reference assets.
+
+Verify the applicable usage guidelines for each asset.
+
+Space Radar
+
+https://dus32w6mqcntr.cloudfront.net/assets/index.html
+
+Inspect available spacecraft models.
+
+Use selected models only where their visual quality, format, and license fit the project.
+
+Check and preserve individual attribution requirements.
+
+B. Procedural 3D Modeling
+
+Three.js is the primary modeling system.
+
+Generate custom models through code instead of depending on external modeling applications.
+
+The AI must actively create:
+
+- Custom spaceship geometry.
+- Detailed hull structures.
+- Cockpit geometry.
+- Engine assemblies.
+- Mechanical components.
+- Armor panels.
+- Wings and fins.
+- Space stations.
+- Asteroids.
+- Environmental structures.
+- Procedural planet terrain.
+- Other 3D objects.
+
+C. Asset Requirements
+
+For each external asset:
+
+1. Record the original source.
+2. Record its license.
+3. Record attribution requirements.
+4. Save it in the appropriate assets folder.
+5. Optimize it for browser rendering.
+6. Never use assets with unclear licensing.
+7. Do not download huge unnecessary asset collections.
+
+Create:
+
+ASSET_LICENSES.md
+
+Record every external asset, its source, license, and attribution requirements.
+
+Custom-generated geometry should also be documented in the project.
+
+---
+
+PART 5 — MANDATORY THREE.JS 3D MODELING AND VISUAL QUALITY REQUIREMENTS
+
+THIS IS ONE OF THE MOST IMPORTANT SECTIONS.
+
+Three.js must be used to create highly detailed, visually impressive 3D models.
+
+Do not produce basic primitive models and call them finished.
+
+Do not create the hero spaceship using only a box, cone, cylinder, or simple triangle.
+
+Use primitive geometry only as building blocks for complex custom models.
+
+A. HERO SPACESHIP — HIGHLY DETAILED CUSTOM MODEL
+
+Create a completely custom futuristic spaceship using Three.js.
+
+The main player spaceship must be one of the most visually impressive elements in the entire game.
+
+Required Spaceship Structure
+
+Create separate detailed geometry for:
+
+1. Main fuselage.
+2. Front nose assembly.
+3. Cockpit structure.
+4. Cockpit glass.
+5. Left and right wings.
+6. Wing extensions.
+7. Armor plates.
+8. Layered hull panels.
+9. Mechanical components.
+10. Engine housings.
+11. Engine nozzles.
+12. Glowing engine cores.
+13. Rear exhaust structures.
+14. Side thrusters.
+15. Antennas and fins.
+16. Surface details.
+17. Small mechanical attachments.
+18. Emissive lighting elements.
+
+Geometry Requirements
+
+Use:
+
+- Custom BufferGeometry.
+- Custom vertices and indices.
+- Beveled and layered geometry.
+- Extruded geometry.
+- Procedural curves.
+- Custom panel geometry.
+- Modular mesh assemblies.
+- InstancedMesh for repeated components.
+- Detailed geometry generators.
+
+Create a recognizable, coherent spaceship silhouette.
+
+The ship should have depth, mechanical complexity, and distinct design features.
+
+Material Requirements
+
+Use:
+
+- MeshStandardMaterial.
+- MeshPhysicalMaterial.
+- Metallic materials.
+- Different roughness values.
+- Normal maps.
+- Bump details where appropriate.
+- Emissive materials.
+- Transparent cockpit glass.
+- Procedural surface textures.
+
+Create multiple material types instead of applying one material to the entire ship.
+
+Visual Effects
+
+Implement:
+
+- Engine glow.
+- Animated thrusters.
+- Engine particles.
+- Boost trails.
+- Speed effects.
+- Emissive lights.
+- Cockpit lighting.
+- Dynamic engine intensity.
+- Ship animation.
+
+Spaceship Quality Levels
+
+Create separate quality configurations.
+
+HIGH:
+
+- Detailed geometry.
+- More surface components.
+- High-quality materials.
+- Additional lighting.
+- More particle effects.
+
+MEDIUM:
+
+- Reduced small geometry.
+- Balanced materials.
+- Moderate particles.
+
+LOW:
+
+- Simplified distant geometry.
+- Reduced effects.
+- Optimized materials.
+
+Do not unnecessarily reduce the visual quality of the main player ship.
+
+B. ADDITIONAL SPACESHIPS
+
+Generate additional spaceship designs using reusable Three.js geometry systems.
+
+Each ship should have a different:
+
+- Silhouette.
+- Wing structure.
+- Engine configuration.
+- Cockpit design.
+- Armor arrangement.
+- Color palette.
+- Visual identity.
+
+Do not simply recolor the same geometry and call it a new spaceship.
+
+C. PROCEDURAL SPACE STATIONS
+
+Create detailed 3D space stations with:
+
+- Central structures.
+- Docking sections.
+- Rotating modules.
+- Communication towers.
+- Solar panels.
+- Lights.
+- Mechanical details.
+- Landing-free visual docking areas.
+
+Generate these using modular Three.js geometry.
+
+D. ASTEROIDS
+
+Create multiple procedural asteroid shapes.
+
+Use:
+
+- Irregular geometry.
+- Noise displacement.
+- Multiple sizes.
+- Different surface materials.
+- Instanced rendering.
+- Distance-based LOD.
+
+Avoid repeating one identical asteroid model everywhere.
+
+E. PROCEDURAL ENVIRONMENT OBJECTS
+
+Create suitable environmental objects using Three.js:
+
+- Space structures.
+- Satellites.
+- Debris.
+- Floating objects.
+- Planetary rocks.
+- Surface formations.
+
+Use reusable procedural geometry generators.
+
+F. 3D MODELING ARCHITECTURE
+
+Create reusable modules:
+
+src/ships/
+geometry/
+generators/
+materials/
+components/
+animation/
+effects/
+
+src/world/
+stations/
+asteroids/
+structures/
+generators/
+
+src/planets/
+geometry/
+terrain/
+materials/
+biomes/
+atmosphere/
+
+Each generator must be reusable and configurable.
+
+Do not put the entire model generation system inside one enormous file.
+
+---
+
+PART 6 — VISUAL QUALITY REQUIREMENTS
+
+The game should feel like a polished sci-fi space game rather than a basic technical Three.js demonstration.
+
+A. Planet Visuals
+
+Create visually diverse procedural planets.
+
+Required planet types:
+
+1. Earth-like planets.
+2. Desert planets.
+3. Ice planets.
+4. Rocky planets.
+5. Volcanic planets.
+6. Gas giants.
+
+Each planet should have its own:
+
+- Radius.
+- Seed.
+- Terrain characteristics.
+- Biome distribution.
+- Color palette.
+- Atmosphere.
+- Cloud coverage.
+- Surface details.
+
+B. Space Environment
+
+Include:
+
+- Dense star fields.
+- Distant galaxies.
+- Nebula clouds.
+- Asteroid fields.
+- Planetary rings.
+- Space stations.
+- Background celestial bodies.
+- Atmospheric planet horizons.
+
+Avoid making the background look empty.
+
+C. Graphics and Effects
+
+Implement:
+
+- Bloom.
+- HDR-compatible lighting where supported.
+- Tone mapping.
+- Ambient lighting.
+- Dynamic engine glow.
+- Motion trails.
+- Particles.
+- Atmospheric scattering.
+- Distance fog.
+- High-quality shadows where affordable.
+- Custom shader effects.
+
+Every expensive visual effect must have a mobile fallback.
+
+---
+
+PART 7 — DEVELOPMENT PHASES
+
+Build the project in the following 12 phases.
+
+Each phase must have implementation, testing, and acceptance criteria.
+
+Do not mark a phase complete simply because code has been written.
+
+PHASE 0 — PROJECT FOUNDATION
+
+Tasks:
+
+1. Inspect the existing workspace.
+2. Create the project structure.
+3. Initialize TypeScript and Vite.
+4. Install Three.js.
+5. Configure linting and type checking.
+6. Configure asset directories.
+7. Create documentation.
+8. Check browser compatibility.
+9. Create a basic WebGL2 renderer.
+10. Add an error handling system.
+11. Create the procedural 3D geometry architecture.
+12. Create reusable geometry generator modules.
+
+Suggested structure:
+
+astrion/
+client/
+src/
+core/
+engine/
+ships/
+geometry/
+generators/
+materials/
+components/
+animation/
+effects/
+planets/
+terrain/
+world/
+physics/
+multiplayer/
+effects/
+audio/
+ui/
+mobile/
+optimization/
+public/
+assets/
+textures/
+environments/
+audio/
+server/
+src/
+rooms/
+networking/
+simulation/
+matchmaking/
+persistence/
+shared/
+types/
+constants/
+protocols/
+third_party/
+docs/
+tests/
+ASSET_LICENSES.md
+README.md
+
+Acceptance Criteria:
+
+- Application starts.
+- 3D renderer works.
+- Browser displays a basic 3D scene.
+- TypeScript checks pass.
+- No major console errors.
+- Geometry generation architecture exists.
+
+PHASE 1 — SPACE ENVIRONMENT
+
+Build the initial space environment.
+
+Tasks:
+
+- Procedural star field.
+- Distant galaxies.
+- Nebula backgrounds.
+- Space lighting.
+- Sky environment.
+- Camera system.
+- Basic environment animation.
+
+Create a beautiful first impression.
+
+Acceptance criteria:
+
+- Space should look visually rich.
+- Camera must work smoothly.
+- Scene should run on Android browsers.
+- Graphics should have quality settings.
+
+PHASE 2 — HERO SPACESHIP
+
+This is a high-priority phase.
+
+Create the main playable spaceship entirely through Three.js procedural modeling.
+
+Tasks:
+
+- Design a custom detailed 3D ship.
+- Generate custom geometry.
+- Create modular ship components.
+- Create detailed armor panels.
+- Generate cockpit and glass.
+- Generate mechanical details.
+- Create engine assemblies.
+- Add PBR materials.
+- Create emissive components.
+- Add engine particle effects.
+- Add ship animations.
+- Add a third-person camera.
+- Create multiple quality levels.
+
+Do not use Blender or require any external modeling application.
+
+Ship controls:
+
+- Forward.
+- Reverse.
+- Pitch.
+- Yaw.
+- Roll.
+- Acceleration.
+- Boost.
+- Braking.
+
+The spaceship must support full 3D orientation and movement.
+
+Do not implement only basic horizontal movement.
+
+Acceptance criteria:
+
+- Ship looks highly detailed.
+- Custom geometry is actually generated.
+- Camera follows smoothly.
+- Movement feels responsive.
+- Model is optimized.
+- Keyboard controls work.
+
+PHASE 3 — FLIGHT PHYSICS
+
+Build the hybrid flight model.
+
+Requirements:
+
+- Arcade responsiveness.
+- Inertia.
+- Momentum.
+- Acceleration.
+- Deceleration.
+- Rotation.
+- Drifting.
+- Speed boost.
+- Configurable gravity.
+- Speed-based camera effects.
+
+Keep controls enjoyable rather than overly difficult.
+
+Do not force realistic orbital simulation.
+
+The gameplay must prioritize fun and responsiveness.
+
+Acceptance criteria:
+
+- Full 3D movement.
+- Smooth rotations.
+- No uncontrolled physics instability.
+- Mobile performance remains acceptable.
+
+PHASE 4 — PROCEDURAL PLANET ENGINE
+
+Integrate ProceduralPlanets.
+
+Build a PlanetManager responsible for creating and managing planets.
+
+Implement:
+
+- Seed-based generation.
+- Different planet presets.
+- Planet radius configuration.
+- Terrain generation.
+- Biome generation.
+- Mountains.
+- Valleys.
+- Craters.
+- Oceans.
+- Atmospheres.
+- Clouds.
+- Planetary rings.
+
+Implement cube-sphere terrain and quadtree LOD.
+
+LOD must increase automatically when the player approaches the surface.
+
+Required visual result:
+
+- Distant planet: beautiful complete sphere.
+- Medium distance: visible surface structures.
+- Close distance: detailed terrain.
+- Very close: high-resolution terrain patches.
+
+Prevent:
+
+- Visible cracks between terrain patches.
+- Abrupt LOD transitions.
+- Severe texture stretching.
+- Excessive geometry.
+- Unnecessary memory consumption.
+
+Acceptance criteria:
+
+- At least three distinct planet presets.
+- Deterministic generation.
+- Smooth terrain LOD.
+- Close-up surface rendering.
+- No major visual artifacts.
+
+PHASE 5 — PLANETARY FLIGHT
+
+Integrate spaceship movement with planetary environments.
+
+IMPORTANT: No planetary landing.
+
+Implement:
+
+- Planet proximity detection.
+- Surface distance calculations.
+- Planet gravity influence.
+- Surface-aware flight assistance.
+- Terrain obstacle detection.
+- Collision avoidance.
+- Close-flying camera adjustments.
+- Atmospheric transitions.
+
+The spaceship must be able to fly above mountains, valleys, and craters.
+
+Create a smooth transition between ordinary space flight and close planetary flight.
+
+Acceptance criteria:
+
+- Ship can fly extremely close to the surface.
+- Terrain stays detailed around the ship.
+- No sudden visual loading.
+- Flight remains responsive.
+
+PHASE 6 — BIOMES AND ENVIRONMENT DETAIL
+
+Create a biome system.
+
+Required biomes:
+
+- Desert.
+- Ice.
+- Rocky.
+- Volcanic.
+- Earth-like.
+- Exotic alien terrain.
+
+Implement:
+
+- Procedural material distribution.
+- Height-based material blending.
+- Surface color maps.
+- Normal maps.
+- Roughness maps.
+- Terrain variation.
+- Crater distribution.
+- Rock and terrain details.
+
+Use Poly Haven and ambientCG textures where useful.
+
+Generate additional surface variation procedurally.
+
+Do not rely on a single texture repeated across the entire planet.
+
+Acceptance criteria:
+
+- Different planets have distinguishable appearances.
+- Biomes blend naturally.
+- Close-up materials look detailed.
+- Texture memory is controlled.
+
+PHASE 7 — ATMOSPHERE AND VISUAL EFFECTS
+
+Implement:
+
+- Atmospheric scattering.
+- Clouds.
+- Planet horizon glow.
+- Volumetric-style visual effects where affordable.
+- Sunlight.
+- Cloud animation.
+- Distance fog.
+- Space-to-atmosphere visual transitions.
+- High-quality lighting.
+
+Add optional visual post-processing:
+
+- Bloom.
+- Motion blur, only if affordable.
+- Color grading.
+- Glow effects.
+
+Do not make expensive post-processing mandatory on mobile.
+
+Acceptance criteria:
+
+- Planets look visually impressive.
+- Atmospheric transitions look smooth.
+- Effects can be disabled on low-end devices.
+
+PHASE 8 — WORLD STREAMING AND OPTIMIZATION
+
+Implement a scalable world system.
+
+Requirements:
+
+- Sector-based world organization.
+- Deterministic sector generation.
+- Planet streaming.
+- Terrain patch streaming.
+- LOD management.
+- Object pooling.
+- Frustum culling.
+- Distance culling.
+- Asset caching.
+- Background generation workers.
+- Memory management.
+
+Do not load the entire universe at once.
+
+Only load relevant nearby world content.
+
+Implement quality settings:
+
+LOW:
+
+- Reduced geometry.
+- Reduced texture resolution.
+- Reduced particles.
+- Simplified shadows.
+
+MEDIUM:
+
+- Moderate terrain detail.
+- Normal atmosphere effects.
+- Moderate particles.
+
+HIGH:
+
+- High terrain detail.
+- Better shadows.
+- More visual effects.
+- Better texture quality.
+
+Acceptance criteria:
+
+- Stable frame pacing.
+- No continuous memory growth.
+- No unnecessary loading of distant content.
+- Performance adapts to device capabilities.
+
+PHASE 9 — MULTIPLAYER FOUNDATION
+
+Integrate Colyseus.
+
+Build authoritative server architecture.
+
+Implement:
+
+- Player connection.
+- Player identification.
+- Ship synchronization.
+- Movement input synchronization.
+- Player state.
+- Server-side validation.
+- Room management.
+- Reconnection handling.
+- Basic matchmaking.
+
+Initial targets:
+
+Open-world instance: 10–20 players.
+
+Battle arena: 8–12 players.
+
+These are development targets, not guaranteed capacities.
+
+Use:
+
+- Client-side prediction.
+- Server reconciliation.
+- Interpolation.
+- Interest management.
+- Appropriate network update rates.
+
+The server must validate gameplay-critical state.
+
+Planet generation must remain deterministic across clients.
+
+Synchronize planet seed, generation version, and configuration rather than transmitting complete terrain meshes.
+
+Acceptance criteria:
+
+- Multiple browser clients can connect.
+- Players can see one another.
+- Ship movement is synchronized.
+- Reconnection is handled.
+- Server controls authoritative gameplay state.
+
+PHASE 10 — GAME MODES AND PROGRESSION
+
+Create:
+
+Open World
+
+- Shared space regions.
+- Exploration.
+- Player encounters.
+- Discoverable locations.
+
+Battle Arenas
+
+- Free For All.
+- Team Deathmatch.
+- Separate match instances.
+- Match results.
+
+Implement fictional sci-fi combat as game-only visual effects and abstract gameplay mechanics.
+
+Add:
+
+- Player XP.
+- Credits.
+- Ship selection.
+- Cosmetic customization.
+- Unlockable ships.
+- Leaderboards.
+- Player statistics.
+
+Keep progression data server-authoritative.
+
+Acceptance criteria:
+
+- Players can join and leave game modes.
+- Match results are recorded.
+- Progression persists.
+- Cosmetic customization works.
+
+PHASE 11 — MOBILE UI AND CONTROLS
+
+Build a responsive mobile interface.
+
+Mobile controls:
+
+- Left virtual joystick.
+- Right camera/look control.
+- Boost.
+- Brake.
+- Directional flight control.
+- Optional auto-level assistance.
+
+HUD:
+
+- Health and shield indicators.
+- Speed indicator.
+- Radar.
+- Nearby player information.
+- Current planet information.
+- Game notifications.
+- Settings.
+
+Desktop controls:
+
+- WASD.
+- Mouse.
+- Space.
+- Shift.
+- Ctrl.
+- Configurable key bindings.
+
+Make all touch targets sufficiently large.
+
+Support:
+
+- Landscape orientation.
+- Responsive layouts.
+- Touch gestures.
+- Pointer lock on supported desktop browsers.
+- Pause and reconnect states.
+
+Acceptance criteria:
+
+- Entire game is usable on Android touchscreen.
+- UI does not overlap important controls.
+- Controls are responsive.
+- Game handles browser resizing.
+
+PHASE 12 — FINAL POLISH AND DEPLOYMENT
+
+Perform a complete QA pass.
+
+Test:
+
+- Desktop Chrome.
+- Android Chrome.
+- Multiple screen sizes.
+- Low graphics settings.
+- High graphics settings.
+- Planet generation.
+- Close planetary flying.
+- Multiplayer synchronization.
+- Network interruptions.
+- Asset loading.
+- Memory usage.
+
+Fix:
+
+- Runtime errors.
+- Rendering bugs.
+- Memory leaks.
+- Shader errors.
+- LOD cracks.
+- UI bugs.
+- Multiplayer desynchronization.
+
+Prepare:
+
+- Production frontend build.
+- Production server build.
+- Deployment documentation.
+- Environment configuration.
+- Asset license documentation.
+- Backup and recovery instructions.
+
+Do not expose secrets or database credentials in frontend code.
+
+---
+
+PART 8 — PERFORMANCE TARGETS
+
+Performance matters especially on Android.
+
+Initial targets:
+
+- 30 FPS minimum target on supported lower-end devices.
+- 60 FPS preferred on capable devices.
+- Responsive input.
+- Progressive asset loading.
+- Controlled GPU memory.
+- Controlled CPU usage.
+- Adaptive graphics.
+
+Use WebGL2 as the baseline.
+
+Do not assume every Android device supports the same GPU features.
+
+Profile actual hardware before increasing visual complexity.
+
+Do not achieve high graphics quality by loading unlimited high-resolution textures.
+
+Use:
+
+- Geometry LOD.
+- Texture compression.
+- Mipmaps.
+- Instancing.
+- Frustum culling.
+- Object pooling.
+- Efficient shaders.
+- Appropriate geometry budgets.
+
+Optimize procedural geometry generation.
+
+Do not regenerate complex spaceship geometry every frame.
+
+Generate models once, cache reusable geometry, and update only the necessary animated components.
+
+---
+
+PART 9 — IMPORTANT DEVELOPMENT RULES
+
+1. Never generate the entire game in one giant untested implementation.
+2. Complete phases sequentially.
+3. Test each phase before proceeding.
+4. Keep existing working features intact.
+5. Do not replace functional systems with placeholder implementations.
+6. Do not create fake multiplayer using only local visual clones.
+7. Do not use random unlicensed assets.
+8. Do not use low-quality placeholder models for the final hero spaceship.
+9. Do not hardcode every planet.
+10. Use deterministic procedural generation.
+11. Keep frontend, backend, and shared code separate.
+12. Avoid unnecessary dependencies.
+13. Read documentation before integrating third-party repositories.
+14. Maintain mobile compatibility throughout development.
+15. Do not claim a feature is complete without verifying it.
+16. Generate custom 3D models using Three.js.
+17. Use detailed geometry instead of simplistic primitive-only models.
+18. Use custom shaders and procedural materials where appropriate.
+19. Maintain reusable geometry generators.
+20. Optimize geometry and materials for mobile.
+
+If an external repository is incompatible, document the issue and build a compatible adapter or replacement rather than breaking the entire project.
+
+If a feature is too expensive for mobile, implement a quality-scaled alternative.
+
+---
+
+PART 10 — PHASE COMPLETION REPORT
+
+After each phase, provide:
+
+1. What was implemented.
+2. Files created.
+3. Files modified.
+4. Dependencies installed.
+5. External assets downloaded.
+6. Custom 3D models generated.
+7. Tests performed.
+8. Test results.
+9. Current performance observations.
+10. Known limitations.
+11. Next phase.
+
+Maintain:
+
+- README.md
+- DEVELOPMENT_PLAN.md
+- ASSET_LICENSES.md
+- CHANGELOG.md
+- TEST_REPORT.md
+
+Update DEVELOPMENT_PLAN.md after every completed phase.
+
+Never mark unimplemented work as completed.
+
+If a blocking issue occurs, explain it and ask for the specific decision or access required.
+
+---
+
+FINAL OBJECTIVE
+
+Deliver ASTRION, a polished, visually impressive, playable 3D multiplayer space game.
+
+The final experience should include:
+
+- Beautiful procedural space environments.
+- Highly detailed custom futuristic spaceships generated using Three.js.
+- Custom mechanical 3D structures.
+- Detailed cockpit and engine geometry.
+- Large procedural planets.
+- Detailed planetary surface rendering.
+- Close planetary flying.
+- Smooth hybrid spaceship physics.
+- Real-time multiplayer.
+- Open-world exploration.
+- Separate battle arenas.
+- Responsive Android browser support.
+- Optimized performance.
+
+The most important priorities are:
+
+1. Excellent spaceship visuals.
+2. Extremely satisfying high-speed flight.
+3. Beautiful procedural planets.
+4. Smooth close-range planetary rendering.
+5. Reliable multiplayer.
+6. Mobile performance.
+
+FIRST ACTION
+
+Start with PHASE 0.
+
+Inspect the existing workspace, initialize the project, configure Three.js, and create the reusable procedural 3D geometry architecture.
+
+Then proceed phase by phase.
+
+Do not skip phases.
+
+Do not use Blender or require any external 3D modeling application.
+
+Create the custom 3D models, spaceships, mechanical components, and environments directly through Three.js code.
+
+The official game name throughout the application, interface, project documentation, menus, and loading screens must be ASTRION.
+
+Build a real, working game rather than a collection of disconnected visual demos.

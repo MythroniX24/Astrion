@@ -1,0 +1,6 @@
+{
+  "name": "ASTRION",
+  "description": "3D multiplayer open-world space exploration and sci-fi combat game built with procedural Three.js spacecraft, cube-sphere quadtree LOD planets, and real-time WebSocket arenas.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}

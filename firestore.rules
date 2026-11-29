@@ -1,0 +1,192 @@
+rules_version = '2';
+service cloud.firestore {
+  match /databases/{database}/documents {
+    // Global default-deny safety net
+    match /{document=**} {
+      allow read, write: if false;
+    }
+
+    function isValidId(id) {
+      return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
+    }
+
+    function incoming() {
+      return request.resource.data;
+    }
+
+    function existing() {
+      return resource.data;
+    }
+
+    function isSignedIn() {
+      return request.auth != null;
+    }
+
+    function isVerifiedUser() {
+      return isSignedIn() && request.auth.token.email_verified == true;
+    }
+
+    function isOwner(uid) {
+      return isSignedIn() && request.auth.uid == uid;
+    }
+
+    function isValidShipId(shipId) {
+      return shipId is string && shipId in ['vanguard', 'valkyrie', 'titan', 'phantom'];
+    }
+
+    function isValidLiveryId(liveryId) {
+      return liveryId is string && liveryId in [
+        'astrion-cobalt',
+        'solar-vanguard',
+        'obsidian-gold',
+        'crimson-raider',
+        'arctic-ghost'
+      ];
+    }
+
+    function isValidPilotProfile(data) {
+      return data.keys().hasAll([
+          'uid',
+          'callsign',
+          'xp',
+          'credits',
+          'selectedShipId',
+          'selectedLiveryId',
+          'unlockedShips',
+          'unlockedLiveries',
+          'discoveredLocations',
+          'kills',
+          'deaths',
+          'matchesPlayed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.keys().hasOnly([
+          'uid',
+          'callsign',
+          'xp',
+          'credits',
+          'selectedShipId',
+          'selectedLiveryId',
+          'unlockedShips',
+          'unlockedLiveries',
+          'discoveredLocations',
+          'kills',
+          'deaths',
+          'matchesPlayed',
+          'createdAt',
+          'updatedAt'
+        ])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.callsign is string
+        && data.callsign.size() >= 2
+        && data.callsign.size() <= 24
+        && data.callsign.matches('^[a-zA-Z0-9_\\- ]+$')
+        && data.xp is number && data.xp >= 0 && data.xp <= 10000000
+        && data.credits is number && data.credits >= 0 && data.credits <= 10000000
+        && isValidShipId(data.selectedShipId)
+        && isValidLiveryId(data.selectedLiveryId)
+        && data.unlockedShips is list
+        && data.unlockedShips.size() >= 1
+        && data.unlockedShips.size() <= 8
+        && data.unlockedShips[0] is string
+        && data.unlockedShips.hasOnly(['vanguard', 'valkyrie', 'titan', 'phantom'])
+        && data.unlockedLiveries is list
+        && data.unlockedLiveries.size() >= 1
+        && data.unlockedLiveries.size() <= 12
+        && data.unlockedLiveries[0] is string
+        && data.unlockedLiveries.hasOnly([
+          'astrion-cobalt',
+          'solar-vanguard',
+          'obsidian-gold',
+          'crimson-raider',
+          'arctic-ghost'
+        ])
+        && data.discoveredLocations is list
+        && data.discoveredLocations.size() <= 32
+        && (data.discoveredLocations.size() == 0 || data.discoveredLocations[0] is string)
+        && data.kills is number && data.kills >= 0 && data.kills <= 1000000
+        && data.deaths is number && data.deaths >= 0 && data.deaths <= 1000000
+        && data.matchesPlayed is number && data.matchesPlayed >= 0 && data.matchesPlayed <= 1000000
+        && data.createdAt is timestamp
+        && data.updatedAt is timestamp;
+    }
+
+    function isValidLeaderboardEntry(data) {
+      return data.keys().hasAll(['uid', 'callsign', 'xp', 'kills', 'shipId', 'updatedAt'])
+        && data.keys().hasOnly(['uid', 'callsign', 'xp', 'kills', 'shipId', 'updatedAt'])
+        && data.uid is string
+        && isValidId(data.uid)
+        && data.uid == request.auth.uid
+        && data.callsign is string
+        && data.callsign.size() >= 2
+        && data.callsign.size() <= 24
+        && data.callsign.matches('^[a-zA-Z0-9_\\- ]+$')
+        && data.xp is number && data.xp >= 0 && data.xp <= 10000000
+        && data.kills is number && data.kills >= 0 && data.kills <= 1000000
+        && isValidShipId(data.shipId)
+        && data.updatedAt is timestamp;
+    }
+
+    match /pilots/{uid} {
+      allow get: if isValidId(uid) && isOwner(uid);
+      allow list: if false;
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidPilotProfile(incoming())
+        && incoming().createdAt == request.time
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidPilotProfile(incoming())
+        && incoming().uid == existing().uid
+        && incoming().createdAt == existing().createdAt
+        && incoming().updatedAt == request.time
+        && (
+          incoming().diff(existing()).affectedKeys().hasOnly([
+            'callsign',
+            'xp',
+            'credits',
+            'selectedShipId',
+            'selectedLiveryId',
+            'unlockedShips',
+            'unlockedLiveries',
+            'discoveredLocations',
+            'kills',
+            'deaths',
+            'matchesPlayed',
+            'updatedAt'
+          ])
+        );
+      allow delete: if false;
+    }
+
+    match /leaderboard/{uid} {
+      allow get: if isValidId(uid) && isSignedIn();
+      allow list: if isSignedIn() && resource.data.xp >= 0;
+      allow create: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidLeaderboardEntry(incoming())
+        && incoming().updatedAt == request.time;
+      allow update: if isVerifiedUser()
+        && isValidId(uid)
+        && isOwner(uid)
+        && isValidLeaderboardEntry(incoming())
+        && incoming().uid == existing().uid
+        && incoming().updatedAt == request.time
+        && incoming().diff(existing()).affectedKeys().hasOnly([
+          'callsign',
+          'xp',
+          'kills',
+          'shipId',
+          'updatedAt'
+        ]);
+      allow delete: if false;
+    }
+  }
+}
