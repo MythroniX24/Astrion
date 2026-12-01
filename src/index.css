@@ -125,11 +125,6 @@
   }
 }
 
-.animate-radar-sweep {
-  animation: radar-sweep 4.6s linear infinite;
-  transform-origin: center;
-}
-
 .animate-critical-pulse {
   animation: critical-pulse 0.75s ease-in-out infinite;
 }

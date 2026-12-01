@@ -12,9 +12,13 @@ interface FlightHudProps {
   onToggleMute: () => void;
   onPause: () => void;
   onToggleAutoLevel: () => void;
+  onToggleFlightMode: () => void;
   onToggleRadarRange: () => void;
   onTriggerShieldSurge: () => void;
   onCycleMode: () => void;
+  onFieldRepair: () => void;
+  onEmergencyStabilize: () => void;
+  onEmergencyTow: () => void;
 }
 
 function formatDistance(meters: number): string {
@@ -88,9 +92,13 @@ export const FlightHud: React.FC<FlightHudProps> = ({
   onToggleMute,
   onPause,
   onToggleAutoLevel,
+  onToggleFlightMode,
   onToggleRadarRange,
   onTriggerShieldSurge,
   onCycleMode,
+  onFieldRepair,
+  onEmergencyStabilize,
+  onEmergencyTow,
 }) => {
   const hullPct = Math.max(0, Math.min(100, Math.round((hud.hull / Math.max(1, hud.maxHull)) * 100)));
   const shieldPct = Math.max(
@@ -342,7 +350,13 @@ export const FlightHud: React.FC<FlightHudProps> = ({
 
           {hud.surfaceWarning && (
             <div className="animate-critical-pulse hud-stroke mt-1 whitespace-nowrap text-center font-display text-[10px] font-extrabold tracking-[0.2em] text-amber-300 uppercase sm:text-xs">
-              LOW ALTITUDE · AIRBORNE CUSHION ACTIVE
+              PULL UP · TERRAIN PROXIMITY WARNING
+            </div>
+          )}
+
+          {hud.nearestPlanet?.overLava && (
+            <div className="animate-critical-pulse hud-stroke mt-1 whitespace-nowrap text-center font-display text-[10px] font-extrabold tracking-[0.2em] text-orange-400 uppercase sm:text-xs">
+              VOLCANIC LAVA THERMAL HAZARD · ASCEND
             </div>
           )}
         </div>
@@ -387,22 +401,51 @@ export const FlightHud: React.FC<FlightHudProps> = ({
             >
               <svg
                 viewBox="-56 -56 112 112"
-                className="h-full w-full overflow-visible sci-glow"
+                className="h-full w-full overflow-hidden sci-glow"
               >
-                <circle cx="0" cy="0" r="52" fill="rgba(4, 15, 30, 0.74)" stroke="#00e5ff" strokeWidth="1.9" />
-                <circle cx="0" cy="0" r="46" fill="none" stroke="#00e5ff" strokeOpacity="0.28" strokeWidth="0.9" strokeDasharray="4 4" />
+                <defs>
+                  <clipPath id="astrion-radar-inner-clip">
+                    <circle cx="0" cy="0" r="46" />
+                  </clipPath>
+                  <linearGradient id="astrion-radar-sweep-grad" x1="0" y1="-46" x2="36" y2="-28" gradientUnits="userSpaceOnUse">
+                    <stop offset="0%" stopColor="#00f0ff" stopOpacity="0.42" />
+                    <stop offset="55%" stopColor="#00d8ff" stopOpacity="0.16" />
+                    <stop offset="100%" stopColor="#00b4ff" stopOpacity="0" />
+                  </linearGradient>
+                </defs>
+
+                <circle cx="0" cy="0" r="52" fill="rgba(4, 15, 30, 0.78)" stroke="#00e5ff" strokeWidth="1.9" />
+                <circle cx="0" cy="0" r="46" fill="none" stroke="#00e5ff" strokeOpacity="0.30" strokeWidth="0.9" strokeDasharray="4 4" />
                 <circle cx="0" cy="0" r="28" fill="none" stroke="#00e5ff" strokeOpacity="0.22" strokeWidth="0.9" />
                 <line x1="-44" y1="0" x2="44" y2="0" stroke="#00e5ff" strokeOpacity="0.18" strokeWidth="0.8" />
                 <line x1="0" y1="-44" x2="0" y2="44" stroke="#00e5ff" strokeOpacity="0.18" strokeWidth="0.8" />
 
-                {/* Animated rotating radar scan beam */}
-                <g className="animate-radar-sweep">
-                  <path
-                    d="M 0 0 L 0 -46 A 46 46 0 0 1 32 -33 Z"
-                    fill="#00e5ff"
-                    fillOpacity="0.16"
-                  />
-                  <line x1="0" y1="0" x2="0" y2="-46" stroke="#00e5ff" strokeOpacity="0.7" strokeWidth="1.1" />
+                {/* Cleanly centered & strictly clipped rotating radar scan sweep */}
+                <g clipPath="url(#astrion-radar-inner-clip)">
+                  <g>
+                    <path
+                      d="M 0 0 L 0 -46 A 46 46 0 0 1 38 -26 Z"
+                      fill="url(#astrion-radar-sweep-grad)"
+                    />
+                    <line
+                      x1="0"
+                      y1="0"
+                      x2="0"
+                      y2="-46"
+                      stroke="#78f6ff"
+                      strokeOpacity="0.9"
+                      strokeWidth="1.35"
+                      strokeLinecap="round"
+                    />
+                    <animateTransform
+                      attributeName="transform"
+                      type="rotate"
+                      from="0 0 0"
+                      to="360 0 0"
+                      dur="3.4s"
+                      repeatCount="indefinite"
+                    />
+                  </g>
                 </g>
 
                 {/* Rotating N / E / S / W cardinal heading indicators */}
@@ -687,11 +730,17 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                     <path d="M4.5 7.5h15M4.5 16.5h15" strokeOpacity="0.7" />
                   </svg>
                   <div className="leading-tight">
-                    <div className="font-display text-[13px] font-extrabold tracking-[0.12em] text-white uppercase">
-                      {hud.nearestPlanet.name}
+                    <div className="flex items-center gap-1.5 font-display text-[13px] font-extrabold tracking-[0.12em] text-white uppercase">
+                      <span>{hud.nearestPlanet.name}</span>
+                      {hud.nearestPlanet.isMoon && (
+                        <span className="border border-sky-400/70 bg-sky-950/80 px-1 py-0.2 text-[9px] font-bold tracking-widest text-sky-300">
+                          MOON
+                        </span>
+                      )}
                     </div>
                     <div className="font-display text-[11px] font-bold tracking-[0.14em] text-[#00e5ff] uppercase">
-                      {hud.nearestPlanet.biome}
+                      {hud.nearestPlanet.planetClass || hud.nearestPlanet.biome}
+                      {hud.nearestPlanet.surfaceTempK ? ` · ${hud.nearestPlanet.surfaceTempK}K` : ''}
                     </div>
                   </div>
                 </div>
@@ -703,7 +752,10 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                     <polygon points="1,15 7.5,3 13,15" />
                     <polygon points="9,15 14,6.5 19,15" opacity="0.75" />
                   </svg>
-                  <span>ALT {formatDistance(hud.nearestPlanet.altitude)}</span>
+                  <span>
+                    ALT {formatDistance(hud.nearestPlanet.altitude)}
+                    {hud.nearestPlanet.gravityPull > 0.2 ? ` · ${(hud.nearestPlanet.gravityPull / 9.8).toFixed(2)}G` : ''}
+                  </span>
                 </div>
 
                 <div className="mt-0.5 flex items-center gap-2 font-display text-[11px] font-bold tracking-[0.12em] uppercase">
@@ -711,8 +763,38 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                     <circle cx="11" cy="8" r="3.4" />
                     <ellipse cx="11" cy="8" rx="9.5" ry="3.2" transform="rotate(-14 11 8)" />
                   </svg>
-                  <span className={hud.nearestPlanet.inAtmosphere ? 'text-amber-300' : 'text-slate-100'}>
-                    {hud.nearestPlanet.inAtmosphere ? 'IN ATMOSPHERE' : 'ORBITAL SPACE'}
+                  <span
+                    className={
+                      hud.nearestPlanet.overLava
+                        ? 'text-orange-400'
+                        : hud.nearestPlanet.overOcean
+                        ? 'text-cyan-300'
+                        : hud.reentryHeat >= 15
+                        ? 'text-orange-300'
+                        : hud.nearestPlanet.inAtmosphere
+                        ? 'text-amber-300'
+                        : hud.nearestPlanet.orbitalState === 'ORBITAL'
+                        ? 'text-[#7ef8ff]'
+                        : 'text-slate-100'
+                    }
+                  >
+                    {hud.nearestPlanet.overLava
+                      ? 'LAVA RIFT · THERMAL HAZARD'
+                      : hud.nearestPlanet.overOcean && hud.nearestPlanet.altitude < 120
+                      ? 'OCEAN HYDRO-SKIM'
+                      : hud.reentryHeat >= 15
+                      ? `RE-ENTRY HEAT ${hud.reentryHeat}%${hud.nearestPlanet.machNumber ? ` · M${hud.nearestPlanet.machNumber.toFixed(1)}` : ''}`
+                      : hud.nearestPlanet.orbitalState === 'SURFACE'
+                      ? `SURFACE CONTACT${hud.nearestPlanet.surfaceFrictionMu !== undefined ? ` · μ ${hud.nearestPlanet.surfaceFrictionMu.toFixed(2)}` : ''}${hud.nearestPlanet.gearCompressionPct ? ` · GEAR ${hud.nearestPlanet.gearCompressionPct}%` : ''}`
+                      : hud.nearestPlanet.inAtmosphere
+                      ? `ATMO ${hud.atmospherePct}%${hud.nearestPlanet.machNumber && hud.nearestPlanet.machNumber >= 0.2 ? ` · MACH ${hud.nearestPlanet.machNumber.toFixed(1)}` : ''}`
+                      : hud.nearestPlanet.orbitalState === 'ORBITAL'
+                      ? `ORBITAL · PE ${formatDistance(hud.nearestPlanet.periapsisAlt ?? hud.nearestPlanet.altitude)}${hud.nearestPlanet.apoapsisAlt && hud.nearestPlanet.apoapsisAlt < 500000 ? ` · AP ${formatDistance(hud.nearestPlanet.apoapsisAlt)}` : ` · Vc ${hud.nearestPlanet.circularOrbitSpeed} M/S`}`
+                      : hud.nearestPlanet.orbitalState === 'ESCAPE'
+                      ? `ESCAPE · Ve ${hud.nearestPlanet.escapeVelocity} M/S`
+                      : hud.nearestPlanet.orbitalState === 'SUBORBITAL'
+                      ? `SUBORBITAL · Vc ${hud.nearestPlanet.circularOrbitSpeed} M/S`
+                      : 'ORBITAL SPACE'}
                   </span>
                 </div>
               </button>
@@ -731,17 +813,138 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                   {hud.nearestPlanet.name}
                 </span>
                 <span className="font-display text-[9px] font-bold tracking-[0.12em] text-[#00e5ff] uppercase">
-                  {hud.nearestPlanet.biome}
+                  {hud.nearestPlanet.planetClass || hud.nearestPlanet.biome}
                 </span>
                 <span className="mt-0.5 font-mono-num text-[10px] font-bold text-slate-100">
                   ALT {formatDistance(hud.nearestPlanet.altitude)}
                 </span>
-                <span className={`font-display text-[9px] font-bold uppercase ${hud.nearestPlanet.inAtmosphere ? 'text-amber-300' : 'text-slate-200'}`}>
-                  {hud.nearestPlanet.inAtmosphere ? 'ATMOSPHERE' : 'ORBITAL SPACE'}
+                <span
+                  className={`font-display text-[9px] font-bold uppercase ${
+                    hud.nearestPlanet.overLava
+                      ? 'text-orange-400'
+                      : hud.reentryHeat >= 15
+                      ? 'text-orange-300'
+                      : hud.nearestPlanet.inAtmosphere
+                      ? 'text-amber-300'
+                      : 'text-slate-200'
+                  }`}
+                >
+                  {hud.nearestPlanet.overLava
+                    ? 'LAVA HAZARD'
+                    : hud.reentryHeat >= 15
+                    ? `HEAT ${hud.reentryHeat}%`
+                    : hud.nearestPlanet.inAtmosphere
+                    ? `ATMO ${hud.atmospherePct}%`
+                    : hud.nearestPlanet.orbitalState}
                 </span>
               </button>
             )}
           </div>
+
+          {/* =================================================================
+              MODULAR SPACECRAFT DAMAGE DIAGNOSTICS & FIELD RECOVERY STRIP
+              Appears cleanly under the top-left cluster when any module is damaged
+          ================================================================== */}
+          {hud.shipDamage && hud.shipDamage.overallLevel !== 'NOMINAL' && (
+            <div
+              data-testid="modular-damage-hud"
+              data-damage-level={hud.shipDamage.overallLevel}
+              className="pointer-events-auto mt-2 flex max-w-[440px] flex-col gap-1.5 border border-amber-400/75 bg-[#061022]/90 px-2.5 py-2 shadow-lg"
+            >
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div className="flex items-center gap-1.5">
+                  <span
+                    className={`inline-block h-2 w-2 rounded-full ${
+                      hud.shipDamage.disabled
+                        ? 'animate-ping bg-rose-500'
+                        : hud.shipDamage.overallLevel === 'CRITICAL' ||
+                          hud.shipDamage.overallLevel === 'SEVERE'
+                        ? 'bg-rose-400'
+                        : 'bg-amber-400'
+                    }`}
+                  />
+                  <span className="font-display text-[10px] font-extrabold tracking-[0.14em] text-white uppercase sm:text-[11px]">
+                    {hud.shipDamage.disabled
+                      ? 'SHIP SYSTEMS DISABLED · ADRIFT'
+                      : `DAMAGE · ${hud.shipDamage.overallLevel} (THR ${hud.shipDamage.mainThrustPct}% · RCS ${hud.shipDamage.rcsAuthorityPct}%)`}
+                  </span>
+                </div>
+
+                {hud.shipDamage.stationRepairActive && (
+                  <span className="font-mono-num text-[9px] font-bold tracking-wider text-emerald-300 uppercase">
+                    STATION REPAIRING...
+                  </span>
+                )}
+              </div>
+
+              {/* 6 Key Spacecraft Subsystem Health Badges */}
+              <div className="grid grid-cols-6 gap-1 font-mono-num text-[9px] font-bold">
+                {(
+                  [
+                    { label: 'HULL', val: hud.shipDamage.modules.hull },
+                    { label: 'ENG', val: hud.shipDamage.modules.mainEngines },
+                    { label: 'RCS', val: hud.shipDamage.modules.rcsThrusters },
+                    { label: 'STB', val: hud.shipDamage.modules.stabilizer },
+                    { label: 'FCTL', val: hud.shipDamage.modules.flightControl },
+                    { label: 'GEAR', val: hud.shipDamage.modules.landingGear },
+                  ] as const
+                ).map((m) => (
+                  <div
+                    key={m.label}
+                    className={`flex flex-col items-center border px-1 py-0.5 ${
+                      m.val <= 25
+                        ? 'border-rose-500/80 bg-rose-950/60 text-rose-200'
+                        : m.val <= 65
+                        ? 'border-amber-400/70 bg-amber-950/45 text-amber-200'
+                        : 'border-sky-500/40 bg-slate-900/70 text-emerald-300'
+                    }`}
+                  >
+                    <span>{m.label}</span>
+                    <span>{m.val}%</span>
+                  </div>
+                ))}
+              </div>
+
+              {/* Non-Forced Field Recovery Actions (Field Repair [X], Gyro Stabilize, Optional Tow) */}
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                <button
+                  type="button"
+                  data-testid="field-repair-btn"
+                  disabled={!hud.shipDamage.canFieldRepair}
+                  onClick={blurAndCall(onFieldRepair)}
+                  className={`cursor-pointer border px-2 py-0.5 font-display text-[10px] font-extrabold tracking-wider uppercase transition-colors ${
+                    hud.shipDamage.canFieldRepair
+                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-400/35'
+                      : 'cursor-not-allowed border-slate-700 bg-slate-900/60 text-slate-400'
+                  }`}
+                >
+                  {hud.shipDamage.canFieldRepair
+                    ? 'Field Repair [X]'
+                    : `Repair Cooldown (${hud.shipDamage.fieldRepairCooldownSec}s)`}
+                </button>
+
+                <button
+                  type="button"
+                  data-testid="emergency-stabilize-btn"
+                  onClick={blurAndCall(onEmergencyStabilize)}
+                  className="cursor-pointer border border-sky-400/75 bg-sky-500/20 px-2 py-0.5 font-display text-[10px] font-bold tracking-wider text-sky-200 uppercase hover:bg-sky-400/30"
+                >
+                  Stabilize Spin
+                </button>
+
+                {hud.shipDamage.disabled && (
+                  <button
+                    type="button"
+                    data-testid="emergency-tow-btn"
+                    onClick={blurAndCall(onEmergencyTow)}
+                    className="cursor-pointer border border-amber-400 bg-amber-500/25 px-2 py-0.5 font-display text-[10px] font-extrabold tracking-wider text-amber-200 uppercase hover:bg-amber-400/35"
+                  >
+                    Tow to Citadel
+                  </button>
+                )}
+              </div>
+            </div>
+          )}
         </div>
 
         {/* ===================================================================
@@ -930,6 +1133,23 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                   </svg>
                   <span>BST {boostPct}%</span>
                 </span>
+
+                {/* Interactive Flight Mode Switch (Assisted / Advanced 6DOF) */}
+                <span className="h-4 w-px bg-[#00e5ff]/45" />
+                <button
+                  type="button"
+                  tabIndex={-1}
+                  onClick={blurAndCall(onToggleFlightMode)}
+                  title="Switch Flight Physics Mode: Assisted / Advanced 6DOF (V)"
+                  aria-label={`Flight Mode ${hud.flightMode === 'advanced' ? 'Advanced' : 'Assisted'}. Click to switch`}
+                  className={`pointer-events-auto cursor-pointer font-display text-[10px] font-extrabold tracking-[0.12em] uppercase transition-colors sm:text-[11px] ${
+                    hud.flightMode === 'advanced'
+                      ? 'text-amber-300 hover:text-amber-200'
+                      : 'text-[#7ef8ff] hover:text-white'
+                  }`}
+                >
+                  {hud.flightMode === 'advanced' ? 'ADV' : 'AST'}
+                </button>
 
                 {/* Auto-Level toggle badge when touch controls are hidden */}
                 {!showTouch && (

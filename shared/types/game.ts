@@ -1,5 +1,7 @@
 export type QualityLevel = 'LOW' | 'MEDIUM' | 'HIGH';
 
+export type FlightMode = 'assisted' | 'advanced';
+
 export type GameMode = 'open-world' | 'arena-ffa' | 'arena-tdm';
 
 export type GamePhase = 'title' | 'playing' | 'paused' | 'gameover';
@@ -19,9 +21,94 @@ export type PlanetBiomeType =
   | 'ice'
   | 'rocky'
   | 'volcanic'
-  | 'gas-giant';
+  | 'gas-giant'
+  | 'ice-giant'
+  | 'ocean'
+  | 'barren'
+  | 'super-earth'
+  | 'frozen';
+
+export type PlanetClass =
+  | 'earth-like'
+  | 'super-earth'
+  | 'ocean'
+  | 'desert'
+  | 'rocky'
+  | 'barren'
+  | 'ice-covered'
+  | 'frozen'
+  | 'volcanic'
+  | 'tidally-locked'
+  | 'hot-rocky'
+  | 'cold-rocky'
+  | 'gas-giant'
+  | 'ice-giant';
+
+export type StarSpectralClass = 'O' | 'B' | 'A' | 'F' | 'G' | 'K' | 'M';
+
+export interface StarSpec {
+  id: string;
+  name: string;
+  spectralClass: StarSpectralClass;
+  massSolar: number; // in solar masses
+  luminositySolar: number; // in solar luminosities
+  radius: number; // visual/sim radius in meters
+  temperatureK: number;
+  color: string;
+  coronaColor: string;
+  position: [number, number, number];
+  habitableZoneInner: number; // simulation meters
+  habitableZoneOuter: number; // simulation meters
+  frostLine: number; // simulation meters
+}
+
+export interface OrbitalElements {
+  semiMajorAxis: number; // simulation meters from parent (star or host planet)
+  eccentricity: number; // 0..0.35
+  inclinationRad: number; // radians
+  ascendingNodeRad: number; // Omega
+  argPeriapsisRad: number; // omega
+  meanAnomalyAtEpochRad: number; // M0 at t = 0
+  orbitalPeriodSec: number; // real simulation period (seconds)
+  orbitalVelocity: number; // mean orbital speed (m/s)
+  hillRadius: number; // Hill sphere radius around this body (simulation meters)
+  rocheLimit: number; // Roche limit radius for moons around this body (simulation meters)
+  tidallyLocked: boolean;
+  resonanceLabel?: string; // e.g., '3:2', '2:1'
+}
+
+export interface PlanetPhysicalProfile {
+  massEarth: number;
+  densityGcm3: number;
+  surfaceGravityMs2: number;
+  escapeVelocityMs: number;
+  rotationPeriodSec: number;
+  axialTiltDeg: number;
+  atmosphericPressureAtm: number;
+  atmosphericComposition: string;
+  magneticFieldGauss: number;
+  geologicalActivity: number; // 0..1
+  waterAvailability: number; // 0..1
+  lavaActivity: number; // 0..1 (strictly 0 on non-volcanic worlds)
+  isGasOrIceGiant: boolean;
+}
+
+export interface PlanetClimateProfile {
+  minTempK: number;
+  meanTempK: number;
+  maxTempK: number;
+  albedo: number;
+  greenhouseDeltaK: number;
+  oceanState: 'liquid' | 'frozen' | 'none';
+  polarIceCoverage: number; // 0..1
+  habitabilityIndex: number; // 0..1
+}
 
 export interface ShipStats {
+  mass: number; // metric tonnes (influences F = m*a, rotational inertia & collision momentum)
+  mainThrust: number; // kN main engine thrust force
+  rcsThrust: number; // kN lateral/vertical/retro RCS thrust force
+  dragArea: number; // aerodynamic Cd*A cross-section in planetary atmospheres
   maxSpeed: number;
   boostSpeed: number;
   acceleration: number;
@@ -78,6 +165,58 @@ export interface PlanetConfig {
   ringOuterRadius: number;
   ringColor: string;
   description: string;
+  // Scientific planetary system extensions (optional for backwards compatibility with legacy configs)
+  planetClass?: PlanetClass;
+  isMoon?: boolean;
+  parentPlanetId?: string | null;
+  axialTiltRad?: number;
+  hasLava?: boolean;
+  hasVegetation?: boolean;
+  vegetationDensity?: number; // 0..1
+  isGasOrIceGiant?: boolean;
+  orbital?: OrbitalElements;
+  physical?: PlanetPhysicalProfile;
+  climate?: PlanetClimateProfile;
+  /** Live 3D Keplerian orbital velocity vector (m/s) in world space, updated by stepOrbitalSystem */
+  velocity?: [number, number, number];
+}
+
+export interface PlanetarySystemConfig {
+  seed: number;
+  name: string;
+  architecture: 'solar-analog' | 'compact-inner' | 'resonant-chain' | 'giant-dominated';
+  star: StarSpec;
+  planets: PlanetConfig[]; // includes both planets and moons (moons have isMoon: true & parentPlanetId)
+}
+
+export type ShipModuleId =
+  | 'hull'
+  | 'cockpit'
+  | 'mainEngines'
+  | 'secondaryEngines'
+  | 'rcsThrusters'
+  | 'stabilizer'
+  | 'flightControl'
+  | 'landingGear';
+
+export type ShipDamageLevel =
+  | 'NOMINAL'
+  | 'MINOR'
+  | 'MODERATE'
+  | 'SEVERE'
+  | 'CRITICAL'
+  | 'DISABLED';
+
+export interface ShipDamageHudSnapshot {
+  overallLevel: ShipDamageLevel;
+  disabled: boolean;
+  canFieldRepair: boolean;
+  fieldRepairCooldownSec: number;
+  stationRepairActive: boolean;
+  mainThrustPct: number;
+  rcsAuthorityPct: number;
+  modules: Record<ShipModuleId, number>; // 0..100 health per module
+  lastDamagedModule: ShipModuleId | null;
 }
 
 export interface SpaceStationConfig {
@@ -163,13 +302,36 @@ export interface RadarContact {
   team?: 'none' | 'alpha' | 'omega';
 }
 
+export type OrbitalState =
+  | 'DEEP SPACE'
+  | 'ESCAPE'
+  | 'ORBITAL'
+  | 'SUBORBITAL'
+  | 'ATMOSPHERE'
+  | 'SURFACE';
+
 export interface NearestPlanetHud {
   id: string;
   name: string;
   biome: PlanetBiomeType;
+  planetClass?: PlanetClass;
+  isMoon?: boolean;
   altitude: number; // distance above surface in meters
   inAtmosphere: boolean;
   gravityPull: number;
+  orbitalState: OrbitalState;
+  circularOrbitSpeed: number;
+  escapeVelocity: number;
+  surfaceTempK?: number;
+  overOcean?: boolean;
+  overLava?: boolean;
+  periapsisAlt?: number;
+  apoapsisAlt?: number;
+  orbitalEccentricity?: number;
+  machNumber?: number;
+  surfaceFrictionMu?: number;
+  gearCompressionPct?: number;
+  j2Oblateness?: number;
 }
 
 export interface CombatEventBanner {
@@ -181,11 +343,15 @@ export interface CombatEventBanner {
 export interface HudSnapshot {
   phase: GamePhase;
   mode: GameMode;
+  flightMode: FlightMode;
   speed: number;
   maxSpeed: number;
   throttle: number;
   targetThrottle: number; // 0..100 throttle slider setting
   headingDeg: number; // 0..360 compass heading
+  visualBankDeg: number; // -90..90 dynamic visual banking readout
+  atmospherePct: number; // 0..100 planetary atmospheric entry density
+  reentryHeat: number; // 0..100 aerodynamic atmospheric entry heating
   boostEnergy: number;
   isBoosting: boolean;
   weaponHeat: number;
@@ -221,14 +387,20 @@ export interface HudSnapshot {
   matchOutcome: 'victory' | 'defeat' | null;
   runXpEarned: number;
   runCreditsEarned: number;
+  shipDamage?: ShipDamageHudSnapshot;
+  systemSeed?: number;
+  systemName?: string;
+  starClass?: StarSpectralClass;
 }
 
 export interface GameSettings {
   quality: QualityLevel;
+  flightMode: FlightMode;
   invertPitch: boolean;
   autoLevel: boolean;
   mouseSensitivity: number;
   joystickSensitivity: number;
+  cameraSensitivity: number;
   flightInertia: number; // 0.35 (snappy) .. 1.0 (heavy drift)
   masterVolume: number;
   muted: boolean;

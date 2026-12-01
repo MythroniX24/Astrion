@@ -38,66 +38,66 @@ export function createShipMaterials(
     color: new THREE.Color(livery.hullPrimary),
     map: textures.hullAlbedo,
     normalMap: textures.hullNormal,
-    normalScale: new THREE.Vector2(0.55, 0.55),
+    normalScale: new THREE.Vector2(0.75, 0.75),
     roughnessMap: textures.hullRoughness,
-    roughness: 0.36,
-    metalness: 0.68,
-    clearcoat: 0.62,
-    clearcoatRoughness: 0.2,
-    envMapIntensity: 1.28,
+    roughness: 0.28,
+    metalness: 0.74,
+    clearcoat: 0.85,
+    clearcoatRoughness: 0.14,
+    envMapIntensity: 1.55,
   });
 
   const hullSecondary = new THREE.MeshStandardMaterial({
     color: new THREE.Color(livery.hullSecondary),
     normalMap: textures.hullNormal,
-    normalScale: new THREE.Vector2(0.45, 0.45),
+    normalScale: new THREE.Vector2(0.6, 0.6),
     roughnessMap: textures.hullRoughness,
-    roughness: 0.44,
-    metalness: 0.54,
-    envMapIntensity: 1.1,
+    roughness: 0.36,
+    metalness: 0.64,
+    envMapIntensity: 1.35,
   });
 
   const armorDark = new THREE.MeshStandardMaterial({
     color: new THREE.Color(livery.armorDark),
     normalMap: textures.armorNormal,
-    normalScale: new THREE.Vector2(0.5, 0.5),
-    roughness: 0.72,
-    metalness: 0.32,
-    envMapIntensity: 0.9,
+    normalScale: new THREE.Vector2(0.65, 0.65),
+    roughness: 0.62,
+    metalness: 0.42,
+    envMapIntensity: 1.05,
   });
 
   const metallicTrim = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#a8bacf'),
-    roughness: 0.2,
-    metalness: 0.94,
-    envMapIntensity: 1.45,
+    color: new THREE.Color('#c2d4ea'),
+    roughness: 0.16,
+    metalness: 0.96,
+    envMapIntensity: 1.65,
   });
 
   const nozzleMetal = new THREE.MeshStandardMaterial({
-    color: new THREE.Color('#343d4c'),
+    color: new THREE.Color('#2a3342'),
     normalMap: textures.armorNormal,
-    normalScale: new THREE.Vector2(0.25, 0.25),
-    roughness: 0.32,
-    metalness: 0.92,
-    envMapIntensity: 1.25,
+    normalScale: new THREE.Vector2(0.35, 0.35),
+    roughness: 0.26,
+    metalness: 0.94,
+    envMapIntensity: 1.45,
   });
 
   // Aerospace fighter canopy glass: physical clearcoat + thin-film iridescence
   // Avoids full-scene extra transmission render pass while delivering sharper specular realism.
   const canopyGlass = new THREE.MeshPhysicalMaterial({
     color: new THREE.Color(livery.canopyTint),
-    roughness: 0.06,
-    metalness: 0.18,
+    roughness: 0.04,
+    metalness: 0.22,
     clearcoat: 1.0,
-    clearcoatRoughness: 0.04,
-    iridescence: 0.65,
-    iridescenceIOR: 1.38,
-    ior: 1.52,
+    clearcoatRoughness: 0.03,
+    iridescence: 0.78,
+    iridescenceIOR: 1.42,
+    ior: 1.54,
     reflectivity: 1.0,
     transparent: true,
-    opacity: 0.72,
+    opacity: 0.76,
     depthWrite: false,
-    envMapIntensity: 1.85,
+    envMapIntensity: 2.1,
   });
 
   const cockpitInterior = new THREE.MeshStandardMaterial({
@@ -109,8 +109,8 @@ export function createShipMaterials(
   const emissiveCore = new THREE.MeshStandardMaterial({
     color: new THREE.Color(livery.emissiveCore),
     emissive: new THREE.Color(livery.emissiveCore),
-    emissiveIntensity: 3.4,
-    roughness: 0.14,
+    emissiveIntensity: 3.9,
+    roughness: 0.12,
     metalness: 0.1,
     toneMapped: false,
   });
@@ -118,8 +118,8 @@ export function createShipMaterials(
   const emissiveAccent = new THREE.MeshStandardMaterial({
     color: new THREE.Color(livery.trimAccent),
     emissive: new THREE.Color(livery.trimAccent),
-    emissiveIntensity: 2.0,
-    roughness: 0.22,
+    emissiveIntensity: 2.4,
+    roughness: 0.18,
     metalness: 0.2,
     toneMapped: false,
   });

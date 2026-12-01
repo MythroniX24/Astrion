@@ -59,8 +59,8 @@ test('CubeSpherePlanetTerrain subdivides near camera and collapses when camera r
   const terrain = new CubeSpherePlanetTerrain(planet, mat, 'HIGH');
   const invMat = new THREE.Matrix4(); // identity local space
 
-  // Initially 6 root face patches
-  terrain.updateLod(new THREE.Vector3(0, 0, 5000), invMat, 12);
+  // Initially 6 root face patches when viewed from deep space
+  terrain.updateLod(new THREE.Vector3(0, 0, planet.radius * 7), invMat, 12);
   assert.equal(terrain.getPatchCount(), 6);
 
   // Move camera close to +Z surface: should subdivide
@@ -72,7 +72,7 @@ test('CubeSpherePlanetTerrain subdivides near camera and collapses when camera r
 
   // Retreat camera far away: should collapse back to 6 root patches
   for (let step = 0; step < 4; step++) {
-    terrain.updateLod(new THREE.Vector3(0, 0, 6000), invMat, 12);
+    terrain.updateLod(new THREE.Vector3(0, 0, planet.radius * 9), invMat, 12);
   }
   assert.equal(terrain.getPatchCount(), 6);
 

@@ -1,11 +1,12 @@
 import React, { useEffect, useState } from 'react';
 import { LIVERY_LIST, SHIP_LIST } from '../../shared/constants/ships';
-import { UNIVERSE_PLANETS } from '../../shared/constants/universe';
+import { AURELIA_DEFAULT_SEED } from '../../shared/universe/planetarySystemGenerator';
 import type {
   GameMode,
   LeaderboardRecord,
   LiveryId,
   PilotProfileData,
+  PlanetarySystemConfig,
   ShipId,
 } from '../../shared/types/game';
 import { fetchLeaderboard } from '../lib/firebase';
@@ -13,12 +14,14 @@ import { fetchLeaderboard } from '../lib/firebase';
 interface HangarModalProps {
   profile: PilotProfileData;
   mode: GameMode;
+  system: PlanetarySystemConfig;
   isSignedIn: boolean;
   onSelectShip: (shipId: ShipId) => void;
   onUnlockShip: (shipId: ShipId, cost: number) => void;
   onSelectLivery: (liveryId: LiveryId) => void;
   onUnlockLivery: (liveryId: LiveryId, cost: number) => void;
   onWarpPlanet: (planetId: string) => void;
+  onGenerateSystem: (seed: number) => void;
   onSwitchMode: (mode: GameMode) => void;
   onSignIn: () => void;
   onClose: () => void;
@@ -29,19 +32,26 @@ type HangarTab = 'ships' | 'planets' | 'leaderboard';
 export const HangarModal: React.FC<HangarModalProps> = ({
   profile,
   mode,
+  system,
   isSignedIn,
   onSelectShip,
   onUnlockShip,
   onSelectLivery,
   onUnlockLivery,
   onWarpPlanet,
+  onGenerateSystem,
   onSwitchMode,
   onSignIn,
   onClose,
 }) => {
   const [tab, setTab] = useState<HangarTab>('ships');
+  const [seedInput, setSeedInput] = useState<string>(String(system.seed));
   const [leaderboard, setLeaderboard] = useState<LeaderboardRecord[]>([]);
   const [loadingLb, setLoadingLb] = useState(false);
+
+  useEffect(() => {
+    setSeedInput(String(system.seed));
+  }, [system.seed]);
 
   useEffect(() => {
     if (tab !== 'leaderboard' || !isSignedIn) return;
@@ -316,33 +326,156 @@ export const HangarModal: React.FC<HangarModalProps> = ({
                 </div>
               </div>
 
-              {/* 6 Procedural Planets Hyper-Jump Grid */}
+              {/* Procedural Star System Generator & Deterministic Seed Navigator */}
+              <div className="border border-sky-400/50 bg-slate-950/85 p-3.5">
+                <div className="flex flex-wrap items-center justify-between gap-3">
+                  <div>
+                    <div className="flex items-center gap-2">
+                      <span
+                        className="inline-block h-3 w-3 rounded-full border border-white/40"
+                        style={{ backgroundColor: system.star.color }}
+                      />
+                      <span className="font-display text-sm font-extrabold tracking-[0.14em] text-white uppercase">
+                        {system.name} · STAR {system.star.name} (CLASS {system.star.spectralClass})
+                      </span>
+                    </div>
+                    <div className="mt-0.5 font-mono-num text-[11px] text-slate-300">
+                      ARCH: <span className="text-sky-300 uppercase">{system.architecture}</span> ·{' '}
+                      MASS {system.star.massSolar} M☉ · LUM {system.star.luminositySolar} L☉ ·{' '}
+                      TEMP {system.star.temperatureK}K · BODIES {system.planets.length}
+                    </div>
+                  </div>
+
+                  <div className="flex flex-wrap items-center gap-2">
+                    <label className="flex items-center gap-1.5 border border-slate-700 bg-slate-900/90 px-2 py-1 font-mono-num text-xs text-slate-200">
+                      <span className="text-[10px] text-slate-400">SEED</span>
+                      <input
+                        type="number"
+                        data-testid="system-seed-input"
+                        value={seedInput}
+                        onChange={(e) => setSeedInput(e.target.value)}
+                        className="w-24 bg-transparent font-mono-num text-xs font-bold text-sky-300 focus:outline-none"
+                      />
+                    </label>
+                    <button
+                      type="button"
+                      data-testid="load-seed-system-btn"
+                      onClick={() => {
+                        const parsed = parseInt(seedInput, 10);
+                        if (!Number.isNaN(parsed) && parsed > 0) {
+                          onGenerateSystem(parsed);
+                        }
+                      }}
+                      className="border border-sky-400 bg-sky-500/20 px-3 py-1.5 font-display text-[11px] font-bold tracking-wider text-sky-200 uppercase hover:bg-sky-400/30"
+                    >
+                      Jump to Seed
+                    </button>
+                    <button
+                      type="button"
+                      data-testid="random-system-btn"
+                      onClick={() => {
+                        const nextSeed = Math.floor(100000 + Math.random() * 899999);
+                        setSeedInput(String(nextSeed));
+                        onGenerateSystem(nextSeed);
+                      }}
+                      className="bg-amber-400 px-3 py-1.5 font-display text-[11px] font-bold tracking-wider text-slate-950 uppercase hover:bg-amber-300"
+                    >
+                      Explore New System
+                    </button>
+                    {system.seed !== AURELIA_DEFAULT_SEED && (
+                      <button
+                        type="button"
+                        data-testid="restore-aurelia-btn"
+                        onClick={() => {
+                          setSeedInput(String(AURELIA_DEFAULT_SEED));
+                          onGenerateSystem(AURELIA_DEFAULT_SEED);
+                        }}
+                        className="border border-emerald-400/80 bg-emerald-500/20 px-3 py-1.5 font-display text-[11px] font-bold tracking-wider text-emerald-200 uppercase hover:bg-emerald-400/30"
+                      >
+                        Aurelia Sector
+                      </button>
+                    )}
+                  </div>
+                </div>
+              </div>
+
+              {/* Procedural Planets & Moons Hyper-Jump Grid */}
               <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                {UNIVERSE_PLANETS.map((planet) => {
+                {system.planets.map((planet) => {
                   const discovered = profile.discoveredLocations.includes(planet.id);
+                  const parentPlanet = planet.parentPlanetId
+                    ? system.planets.find((p) => p.id === planet.parentPlanetId)
+                    : null;
+                  const orbitKm = planet.orbital
+                    ? (planet.orbital.semiMajorAxis / 1000).toFixed(1)
+                    : '0.0';
                   return (
                     <div
                       key={planet.id}
-                      className="flex flex-col justify-between border border-slate-700/80 bg-slate-950/75 p-3.5"
+                      data-testid={`planet-card-${planet.id}`}
+                      className={`flex flex-col justify-between border p-3.5 ${
+                        planet.isMoon
+                          ? 'border-indigo-500/60 bg-slate-950/65'
+                          : 'border-slate-700/80 bg-slate-950/80'
+                      }`}
                     >
                       <div>
                         <div className="flex items-center justify-between gap-2">
-                          <span className="font-display text-sm font-extrabold tracking-wider text-white uppercase">
-                            {planet.name}
-                          </span>
+                          <div className="flex items-center gap-1.5">
+                            <span className="font-display text-sm font-extrabold tracking-wider text-white uppercase">
+                              {planet.name}
+                            </span>
+                            {planet.isMoon && (
+                              <span className="border border-indigo-400/70 bg-indigo-950/80 px-1.5 py-0.5 font-mono-num text-[9px] font-bold text-indigo-200 uppercase">
+                                MOON{parentPlanet ? ` · ${parentPlanet.name}` : ''}
+                              </span>
+                            )}
+                          </div>
                           <span
-                            className="h-3 w-3 rounded-full border border-white/30"
+                            className="h-3 w-3 shrink-0 rounded-full border border-white/30"
                             style={{ backgroundColor: planet.atmosphereColor }}
                           />
                         </div>
-                        <div className="mt-0.5 font-mono-num text-[10px] tracking-[0.14em] text-sky-300 uppercase">
-                          {planet.biome} · R {planet.radius}M · G {planet.gravity}
+                        <div className="mt-0.5 font-mono-num text-[10px] tracking-[0.12em] text-sky-300 uppercase">
+                          {planet.planetClass || planet.biome} · R {planet.radius}M · G {planet.gravity} · ORB {orbitKm}KM
                         </div>
+                        {planet.climate && (
+                          <div className="mt-1 flex flex-wrap gap-1 font-mono-num text-[9px] uppercase">
+                            <span className="border border-slate-700 bg-slate-900 px-1.5 py-0.5 text-slate-300">
+                              {planet.climate.meanTempK}K
+                            </span>
+                            {planet.hasOcean && (
+                              <span className="border border-cyan-500/60 bg-cyan-950/60 px-1.5 py-0.5 text-cyan-200">
+                                LIQUID OCEAN
+                              </span>
+                            )}
+                            {planet.hasVegetation && (
+                              <span className="border border-emerald-500/60 bg-emerald-950/60 px-1.5 py-0.5 text-emerald-200">
+                                BIOSPHERE FLORA
+                              </span>
+                            )}
+                            {planet.hasLava && (
+                              <span className="border border-orange-500/60 bg-orange-950/60 px-1.5 py-0.5 text-orange-200">
+                                ACTIVE LAVA
+                              </span>
+                            )}
+                            {planet.isGasOrIceGiant && (
+                              <span className="border border-purple-400/60 bg-purple-950/60 px-1.5 py-0.5 text-purple-200">
+                                DEEP ATMO BANDS
+                              </span>
+                            )}
+                            {planet.orbital?.resonanceLabel && (
+                              <span className="border border-amber-500/50 bg-amber-950/50 px-1.5 py-0.5 text-amber-200">
+                                RES {planet.orbital.resonanceLabel}
+                              </span>
+                            )}
+                          </div>
+                        )}
                         <p className="mt-2 text-xs leading-relaxed text-slate-300">
                           {planet.description}
                         </p>
                       </div>
-                      <div className="mt-3 flex items-center justify-between pt-2 border-t border-slate-800">
+                      <div className="mt-3 flex items-center justify-between border-t border-slate-800 pt-2">
                         <span className="font-mono-num text-[10px] text-slate-400 uppercase">
                           {discovered ? 'CHARTED' : 'UNCHARTED (+150 CR)'}
                         </span>

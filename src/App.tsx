@@ -1,5 +1,6 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { User } from 'firebase/auth';
+import { DEFAULT_PLANETARY_SYSTEM } from '../shared/constants/universe';
 import {
   type GameMode,
   type GamePhase,
@@ -7,6 +8,7 @@ import {
   type HudSnapshot,
   type LiveryId,
   type PilotProfileData,
+  type PlanetarySystemConfig,
   type ShipId,
 } from '../shared/types/game';
 import { AstrionEngine } from './engine/astrionEngine';
@@ -39,10 +41,12 @@ const LOCAL_SETTINGS_KEY = 'astrion_settings_v1';
 
 const DEFAULT_SETTINGS: GameSettings = {
   quality: 'HIGH',
+  flightMode: 'assisted',
   invertPitch: false,
   autoLevel: true,
   mouseSensitivity: 1.0,
   joystickSensitivity: 1.0,
+  cameraSensitivity: 1.0,
   flightInertia: 0.56,
   masterVolume: 0.7,
   muted: false,
@@ -52,11 +56,15 @@ const DEFAULT_SETTINGS: GameSettings = {
 const INITIAL_HUD: HudSnapshot = {
   phase: 'title',
   mode: 'open-world',
+  flightMode: 'assisted',
   speed: 0,
   maxSpeed: 290,
   throttle: 0,
-  targetThrottle: 15,
+  targetThrottle: 0,
   headingDeg: 0,
+  visualBankDeg: 0,
+  atmospherePct: 0,
+  reentryHeat: 0,
   boostEnergy: 100,
   isBoosting: false,
   weaponHeat: 0,
@@ -134,6 +142,7 @@ function AstrionShell() {
   const [phase, setPhase] = useState<GamePhase>('title');
   const [mode, setMode] = useState<GameMode>('open-world');
   const [hud, setHud] = useState<HudSnapshot>(INITIAL_HUD);
+  const [activeSystem, setActiveSystem] = useState<PlanetarySystemConfig>(DEFAULT_PLANETARY_SYSTEM);
   const [profile, setProfile] = useState<PilotProfileData>(loadLocalProfile);
   const [settings, setSettings] = useState<GameSettings>(loadLocalSettings);
   const [authUser, setAuthUser] = useState<User | null>(null);
@@ -269,8 +278,43 @@ function AstrionShell() {
     );
 
     engineRef.current = engine;
-    (window as unknown as { __astrionTest?: { setHull: (pct: number, hit?: boolean) => void } }).__astrionTest = {
+    setActiveSystem(engine.getActiveSystem());
+    (
+      window as unknown as {
+        __astrionTest?: {
+          setHull: (pct: number, hit?: boolean) => void;
+          setTurn: (yaw: number, pitch?: number, boost?: boolean, durationSec?: number) => void;
+          setFire: (active: boolean) => void;
+          setShip: (shipId: ShipId) => void;
+          triggerCrashTest: (impactSpeed?: number, glancing?: boolean) => void;
+          triggerFieldRepair: () => boolean;
+          triggerEmergencyTow: () => void;
+          loadSystem: (seed: number) => PlanetarySystemConfig;
+          warpToPlanet: (planetId: string) => void;
+          landOnPlanetSurface: (planetId: string) => void;
+          stepPhysics: (frames?: number, dt?: number) => void;
+          getTelemetry: () => ReturnType<AstrionEngine['getTelemetryForTest']>;
+        };
+      }
+    ).__astrionTest = {
       setHull: (pct: number, hit = false) => engine.setHullForTest(pct, hit),
+      setTurn: (yaw: number, pitch = 0, boost = false, durationSec = 1.6) =>
+        engine.setTurnForTest(yaw, pitch, boost, durationSec),
+      setFire: (active: boolean) => engine.setFireForTest(active),
+      setShip: (shipId: ShipId) => engine.setShipForTest(shipId),
+      triggerCrashTest: (impactSpeed = 72, glancing = false) =>
+        engine.triggerCrashTest(impactSpeed, glancing),
+      triggerFieldRepair: () => engine.triggerFieldRepair(),
+      triggerEmergencyTow: () => engine.triggerEmergencyTow(),
+      loadSystem: (seed: number) => {
+        const nextSys = engine.loadPlanetarySystem(seed);
+        setActiveSystem(nextSys);
+        return nextSys;
+      },
+      warpToPlanet: (planetId: string) => engine.warpNearPlanet(planetId),
+      landOnPlanetSurface: (planetId: string) => engine.landOnPlanetSurface(planetId),
+      stepPhysics: (frames = 60, dt = 1 / 30) => engine.stepPhysicsForTest(frames, dt),
+      getTelemetry: () => engine.getTelemetryForTest(),
     };
 
     // Support ?autostart=1 for automated testing and direct launch links
@@ -346,6 +390,11 @@ function AstrionShell() {
 
   const handleToggleAutoLevel = useCallback(() => {
     handleUpdateSettings({ ...settingsRef.current, autoLevel: !settingsRef.current.autoLevel });
+  }, [handleUpdateSettings]);
+
+  const handleToggleFlightMode = useCallback(() => {
+    const next = settingsRef.current.flightMode === 'advanced' ? 'assisted' : 'advanced';
+    handleUpdateSettings({ ...settingsRef.current, flightMode: next });
   }, [handleUpdateSettings]);
 
   const handleSelectShip = useCallback(
@@ -424,6 +473,14 @@ function AstrionShell() {
     setActiveModal('none');
     engineRef.current?.warpNearPlanet(planetId);
     engineRef.current?.setPhase('playing');
+  }, []);
+
+  const handleGenerateSystem = useCallback((seed: number) => {
+    if (!engineRef.current) return;
+    const nextSys = engineRef.current.loadPlanetarySystem(seed);
+    setActiveSystem(nextSys);
+    setActiveModal('none');
+    engineRef.current.setPhase('playing');
   }, []);
 
   const handleSignIn = useCallback(async () => {
@@ -529,9 +586,13 @@ function AstrionShell() {
           onToggleMute={handleToggleMute}
           onPause={() => engineRef.current?.setPhase('paused')}
           onToggleAutoLevel={handleToggleAutoLevel}
+          onToggleFlightMode={handleToggleFlightMode}
           onToggleRadarRange={() => engineRef.current?.toggleRadarRange()}
           onTriggerShieldSurge={() => engineRef.current?.triggerShieldCapacitor()}
           onCycleMode={handleCycleMode}
+          onFieldRepair={() => engineRef.current?.triggerFieldRepair()}
+          onEmergencyStabilize={() => engineRef.current?.triggerEmergencyStabilize()}
+          onEmergencyTow={() => engineRef.current?.triggerEmergencyTow()}
         />
       )}
 
@@ -606,12 +667,14 @@ function AstrionShell() {
         <HangarModal
           profile={profile}
           mode={mode}
+          system={activeSystem}
           isSignedIn={Boolean(authUser)}
           onSelectShip={handleSelectShip}
           onUnlockShip={handleUnlockShip}
           onSelectLivery={handleSelectLivery}
           onUnlockLivery={handleUnlockLivery}
           onWarpPlanet={handleWarpPlanet}
+          onGenerateSystem={handleGenerateSystem}
           onSwitchMode={handleSelectMode}
           onSignIn={handleSignIn}
           onClose={closeModal}

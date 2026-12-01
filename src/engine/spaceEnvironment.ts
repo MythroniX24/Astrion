@@ -8,7 +8,13 @@ export interface SpaceEnvironmentRig {
   sunLight: THREE.DirectionalLight;
   hemiLight: THREE.HemisphereLight;
   rimLight: THREE.DirectionalLight;
-  update: (cameraPos: THREE.Vector3, time: number, atmoColor: THREE.Color | null, atmoFactor: number) => void;
+  update: (
+    cameraPos: THREE.Vector3,
+    time: number,
+    atmoColor: THREE.Color | null,
+    atmoFactor: number,
+    planetUp?: THREE.Vector3 | null
+  ) => void;
   setQuality: (quality: QualityLevel) => void;
   dispose: () => void;
 }
@@ -31,6 +37,7 @@ export function createSpacePmremEnvironment(
   const envSphere = new THREE.Mesh(
     new THREE.SphereGeometry(20, 24, 16),
     new THREE.ShaderMaterial({
+      name: 'astrion-space-pmrem',
       uniforms: {
         uSunDir: { value: sunDirection.clone().normalize() },
       },
@@ -49,14 +56,14 @@ export function createSpacePmremEnvironment(
           // Deep cosmic ambient base + vivid sapphire galactic horizon fill
           vec3 col = mix(vec3(0.08, 0.17, 0.34), vec3(0.035, 0.06, 0.14), clamp(d.y * 0.5 + 0.5, 0.0, 1.0));
           // Planetary azure earthshine bounce from lower hemisphere
-          float bounce = smoothstep(0.18, -0.85, d.y);
+          float bounce = 1.0 - smoothstep(-0.85, 0.18, d.y);
           col += vec3(0.12, 0.34, 0.62) * bounce * 0.95;
           // Crisp solar key highlight for metallic specular glints on wings & canopy
-          float sunDot = max(0.0, dot(d, uSunDir));
+          float sunDot = max(0.0001, dot(d, uSunDir));
           col += vec3(5.2, 4.6, 3.8) * pow(sunDot, 26.0);
           col += vec3(0.75, 0.68, 0.58) * pow(sunDot, 4.0) * 0.62;
           // Electric cyan-blue starlight rim fill so shadowed hull panels stay sleek & luminous
-          float rimDot = max(0.0, dot(d, normalize(vec3(-uSunDir.x, 0.4, -uSunDir.z))));
+          float rimDot = max(0.0001, dot(d, normalize(vec3(-uSunDir.x, 0.4, -uSunDir.z))));
           col += vec3(0.24, 0.58, 0.98) * pow(rimDot, 2.8) * 1.05;
           gl_FragColor = vec4(col, 1.0);
         }
@@ -76,9 +83,10 @@ export function createSpacePmremEnvironment(
 /**
  * Constructs a cinematic AAA procedural space environment:
  * - Multi-octave GLSL electric-blue/cyan galactic nebulae, violet deep-space clouds & solar corona
- * - Dense custom GLSL Airy-disc spectral starfield (crisp round optical stars + twinkling star clusters)
+ * - Seamless in-atmosphere sunlit planetary sky dome scattering (zenith + bright horizon + sunset rim)
+ * - Dense custom GLSL Airy-disc spectral starfield with log-depth precision
  * - Blazing primary star with soft corona halo
- * - Warm/Cool 3-point space lighting rig with smooth atmospheric fog transitions
+ * - Warm/Cool 3-point space lighting rig with clear low-density atmospheric perspective
  */
 export function createSpaceEnvironment(
   scene: THREE.Scene,
@@ -90,53 +98,49 @@ export function createSpaceEnvironment(
 
   const sunDirection = new THREE.Vector3(0.68, 0.36, 0.64).normalize();
 
-  // 1. Procedural Electric-Blue & Cyan Galactic Nebula + Solar Corona Sky Dome
-  const skyGeom = new THREE.SphereGeometry(14000, 32, 24);
+  // 1. Procedural Electric-Blue & Cyan Galactic Nebula + In-Atmosphere Planetary Sky Dome
+  const skyGeom = new THREE.SphereGeometry(155000, 32, 24);
   const skyMat = new THREE.ShaderMaterial({
+    name: 'astrion-sky-dome',
     uniforms: {
       uSunDir: { value: sunDirection.clone() },
       uTime: { value: 0 },
+      uAtmoColor: { value: new THREE.Color('#4db8ff') },
+      uAtmoFactor: { value: 0 },
+      uPlanetUp: { value: new THREE.Vector3(0, 1, 0) },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vDir;
       void main() {
         vDir = normalize(position);
         gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform vec3 uSunDir;
       uniform float uTime;
+      uniform vec3 uAtmoColor;
+      uniform float uAtmoFactor;
+      uniform vec3 uPlanetUp;
       varying vec3 vDir;
 
-      float hash(vec3 p) {
-        p = fract(p * 0.3183099 + 0.1);
-        p *= 17.0;
-        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      // Ultra-lightweight, zero-seam 3D gyroid turbulence (mobile-GPU friendly & organic nebula wisps)
+      float gyroid(vec3 p) {
+        return dot(sin(p), cos(p.yzx));
       }
 
-      float noise(vec3 x) {
-        vec3 i = floor(x);
-        vec3 f = fract(x);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(
-          mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
-              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-          mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
-              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
-          f.z
-        );
-      }
-
-      float fbm(vec3 p) {
-        float v = 0.0;
-        float a = 0.52;
-        for (int i = 0; i < 4; i++) {
-          v += a * noise(p);
-          p = p * 2.15 + vec3(2.1, -1.3, 0.8);
-          a *= 0.5;
-        }
-        return v;
+      float nebulaFbm(vec3 p) {
+        float n = 0.50 * gyroid(p);
+        p = p * 2.07 + vec3(1.7, -1.3, 0.9);
+        n += 0.26 * gyroid(p);
+        p = p * 2.09 + vec3(-1.1, 1.9, -1.4);
+        n += 0.13 * gyroid(p);
+        return clamp(n * 0.38 + 0.5, 0.0, 1.0);
       }
 
       void main() {
@@ -146,13 +150,14 @@ export function createSpaceEnvironment(
 
         // Crisp sweeping diagonal galactic nebula ribbon (deep space contrast behind asteroids & planets)
         float diagCoord = d.x * 0.74 - d.y * 0.62 + d.z * 0.18 + 0.12;
-        float galacticRibbon = exp(-pow(abs(diagCoord), 1.65) * 8.2);
+        float diagAbs = abs(diagCoord);
+        float galacticRibbon = exp(-diagAbs * diagAbs * 11.5 - diagAbs * 2.4);
 
-        // Multi-scale turbulent cosmic gas clouds & fine filaments
-        float warp = fbm(d * 3.4 + vec3(0.0, uTime * 0.0014, 0.0));
-        float cloud = fbm(d * 5.2 + vec3(warp * 1.15, -warp * 0.85, warp * 0.65));
-        float filaments = fbm(d * 13.5 + vec3(4.2, -1.7, 2.5));
-        float darkRift = 1.0 - smoothstep(0.46, 0.72, filaments) * exp(-abs(diagCoord) * 14.0) * 0.72;
+        // Multi-scale turbulent cosmic gas clouds & fine filaments (low ALU count, zero register pressure)
+        float warp = nebulaFbm(d * 3.1 + vec3(0.0, uTime * 0.0014, 0.0));
+        float cloud = nebulaFbm(d * 4.8 + vec3(warp * 1.35, -warp * 0.95, warp * 0.75));
+        float filaments = clamp(gyroid(d * 11.5 + vec3(warp * 2.4, -1.7, 2.5)) * 0.34 + 0.5, 0.0, 1.0);
+        float darkRift = 1.0 - smoothstep(0.46, 0.76, filaments) * exp(-diagAbs * 14.0) * 0.68;
 
         // Luminous electric blue, bright cyan, and cosmic violet nebula palette
         vec3 deepSapphire = vec3(0.025, 0.14, 0.44);
@@ -160,10 +165,10 @@ export function createSpaceEnvironment(
         vec3 brightCyan = vec3(0.16, 0.82, 1.0);
         vec3 cosmicViolet = vec3(0.32, 0.10, 0.68);
 
-        float nebCore = smoothstep(0.50, 0.86, cloud) * smoothstep(0.42, 0.82, filaments);
-        vec3 neb = deepSapphire * smoothstep(0.34, 0.82, cloud) * 0.92
-          + electricBlue * smoothstep(0.48, 0.85, cloud) * 0.78
-          + brightCyan * nebCore * 1.12;
+        float nebCore = smoothstep(0.48, 0.84, cloud) * smoothstep(0.40, 0.80, filaments);
+        vec3 neb = deepSapphire * smoothstep(0.30, 0.80, cloud) * 0.95
+          + electricBlue * smoothstep(0.46, 0.84, cloud) * 0.82
+          + brightCyan * nebCore * 1.18;
 
         col += neb * galacticRibbon * darkRift;
 
@@ -171,27 +176,45 @@ export function createSpaceEnvironment(
         vec3 knotA = normalize(vec3(-0.14, 0.28, -0.95));
         vec3 knotB = normalize(vec3(-0.32, -0.36, -0.87));
         vec3 knotViolet = normalize(vec3(0.24, -0.40, -0.88));
-        float kA = pow(max(0.0, dot(d, knotA)), 24.0) * smoothstep(0.38, 0.82, cloud);
-        float kB = pow(max(0.0, dot(d, knotB)), 18.0) * smoothstep(0.40, 0.82, filaments);
-        float kV = pow(max(0.0, dot(d, knotViolet)), 12.0) * smoothstep(0.40, 0.84, cloud);
+        float kA = exp(-22.0 * (1.0 - clamp(dot(d, knotA), -1.0, 1.0))) * smoothstep(0.36, 0.82, cloud);
+        float kB = exp(-16.0 * (1.0 - clamp(dot(d, knotB), -1.0, 1.0))) * smoothstep(0.38, 0.82, filaments);
+        float kV = exp(-11.0 * (1.0 - clamp(dot(d, knotViolet), -1.0, 1.0))) * smoothstep(0.38, 0.84, cloud);
 
-        col += vec3(0.06, 0.48, 1.0) * kA * 1.15 + vec3(0.42, 0.92, 1.0) * pow(kA, 2.0) * 1.25;
-        col += vec3(0.04, 0.38, 0.92) * kB * 0.92 + vec3(0.26, 0.82, 1.0) * pow(kB, 2.0) * 0.88;
+        col += vec3(0.06, 0.48, 1.0) * kA * 1.15 + vec3(0.42, 0.92, 1.0) * (kA * kA) * 1.25;
+        col += vec3(0.04, 0.38, 0.92) * kB * 0.92 + vec3(0.26, 0.82, 1.0) * (kB * kB) * 0.88;
         col += cosmicViolet * kV * 0.86 + vec3(0.14, 0.34, 0.88) * kV * 0.36;
 
-        // Blazing solar corona + subtle horizontal anamorphic lens flare streak
-        float sunDot = max(0.0, dot(d, uSunDir));
-        col += vec3(1.0, 0.92, 0.78) * pow(sunDot, 280.0) * 2.1;
-        col += vec3(0.95, 0.62, 0.32) * pow(sunDot, 24.0) * 0.28;
+        // Branchless space-to-planet atmospheric sky transition when descending into a planet
+        vec3 up = normalize(uPlanetUp);
+        vec3 sunN = normalize(uSunDir);
+        float elev = dot(d, up);
+        float sunElev = dot(up, sunN);
+        float daySide = smoothstep(-0.22, 0.35, sunElev);
+        float horizonBand = exp(-abs(elev) * 4.2);
+        float zenithGlow = smoothstep(-0.15, 0.85, elev);
+        vec3 skyZenith = mix(uAtmoColor * 0.26, uAtmoColor * 0.72 + vec3(0.04, 0.14, 0.28), daySide);
+        vec3 skyHorizon = mix(uAtmoColor * 0.55, uAtmoColor * 1.18 + vec3(0.24, 0.28, 0.32), daySide);
+        float twilight = (1.0 - smoothstep(-0.10, 0.55, sunElev)) * smoothstep(-0.35, 0.05, sunElev);
+        skyHorizon += vec3(0.85, 0.42, 0.16) * twilight * horizonBand * 0.85;
+        vec3 atmoSky = mix(skyZenith, skyHorizon, horizonBand) * (0.45 + 0.55 * zenithGlow);
+        float atmoBlend = clamp(uAtmoFactor * (0.42 + 0.54 * daySide), 0.0, 0.94);
+        col = mix(col, atmoSky, atmoBlend);
 
-        vec3 sunRight = normalize(cross(vec3(0.0, 1.0, 0.0), uSunDir));
-        vec3 sunUp = cross(uSunDir, sunRight);
+        // Blazing solar corona + subtle horizontal anamorphic lens flare streak
+        float sunDot = clamp(dot(d, sunN), -1.0, 1.0);
+        float sunGap = max(0.0, 1.0 - sunDot);
+        col += vec3(1.0, 0.92, 0.78) * exp(-260.0 * sunGap) * 2.1;
+        col += vec3(0.95, 0.62, 0.32) * exp(-24.0 * sunGap) * 0.28;
+
+        vec3 sunRight = normalize(cross(vec3(0.0, 1.0, 0.0), sunN));
+        vec3 sunUp = cross(sunN, sunRight);
         float flareX = abs(dot(d, sunRight));
         float flareY = abs(dot(d, sunUp));
         float anamorphic = exp(-flareY * 72.0) * exp(-flareX * 5.2) * smoothstep(0.35, 0.95, sunDot);
         col += vec3(0.42, 0.84, 1.0) * anamorphic * 0.52;
 
         gl_FragColor = vec4(col, 1.0);
+        #include <logdepthbuf_fragment>
       }
     `,
     side: THREE.BackSide,
@@ -204,7 +227,7 @@ export function createSpaceEnvironment(
   group.add(skyDome);
   disposables.push(skyGeom, skyMat);
 
-  // 2. Custom GLSL Airy-Disc Multi-Spectral Starfield (crisp dense optical stars, zero square pixels!)
+  // 2. Custom GLSL Airy-Disc Multi-Spectral Starfield (crisp dense optical stars, log-depth safe)
   const buildStarfield = (count: number) => {
     const rand = createSeededRandom(90901);
     const positions = new Float32Array(count * 3);
@@ -224,7 +247,7 @@ export function createSpaceEnvironment(
       const v = rand();
       const theta = u * Math.PI * 2;
       const phi = Math.acos(2 * v - 1);
-      const r = 7400 + rand() * 4400;
+      const r = 88000 + rand() * 48000;
       positions[i * 3] = r * Math.sin(phi) * Math.cos(theta);
       positions[i * 3 + 1] = r * Math.cos(phi);
       positions[i * 3 + 2] = r * Math.sin(phi) * Math.sin(theta);
@@ -246,11 +269,15 @@ export function createSpaceEnvironment(
     geom.setAttribute('aPhase', new THREE.BufferAttribute(phases, 1));
 
     const mat = new THREE.ShaderMaterial({
+      name: 'astrion-starfield',
       uniforms: {
         uTime: { value: 0 },
         uPixelRatio: { value: Math.min(window.devicePixelRatio || 1, 2) },
+        uVisibility: { value: 1.0 },
       },
       vertexShader: `
+        #include <common>
+        #include <logdepthbuf_pars_vertex>
         attribute vec3 aColor;
         attribute float aSize;
         attribute float aPhase;
@@ -264,20 +291,25 @@ export function createSpaceEnvironment(
           vec4 mvPos = modelViewMatrix * vec4(position, 1.0);
           gl_PointSize = clamp(aSize * uPixelRatio, 1.3, 12.0);
           gl_Position = projectionMatrix * mvPos;
+          #include <logdepthbuf_vertex>
         }
       `,
       fragmentShader: `
+        #include <common>
+        #include <logdepthbuf_pars_fragment>
+        uniform float uVisibility;
         varying vec3 vColor;
         varying float vTwinkle;
         void main() {
-          vec2 uv = gl_PointCoord - vec2(0.5);
-          float d = length(uv);
+          vec2 ptUv = gl_PointCoord - vec2(0.5);
+          float d = length(ptUv);
           if (d > 0.5) discard;
           // Sharp optical Airy core + soft cyan-tinted diffraction halo
           float core = exp(-d * d * 26.0);
           float halo = exp(-d * d * 7.0) * 0.48;
-          float intensity = (core + halo) * vTwinkle;
+          float intensity = (core + halo) * vTwinkle * uVisibility;
           gl_FragColor = vec4(vColor * (1.05 + core * 0.75), clamp(intensity, 0.0, 1.0));
+          #include <logdepthbuf_fragment>
         }
       `,
       transparent: true,
@@ -294,7 +326,7 @@ export function createSpaceEnvironment(
   group.add(starBundle.pts);
 
   // 3. Blazing Primary Sun Disc
-  const sunGeom = new THREE.SphereGeometry(340, 20, 16);
+  const sunGeom = new THREE.SphereGeometry(3400, 20, 16);
   const sunMat = new THREE.MeshBasicMaterial({
     color: 0xfff5dc,
     fog: false,
@@ -331,9 +363,9 @@ export function createSpaceEnvironment(
   rimLight.position.copy(sunDirection).multiplyScalar(-180).add(new THREE.Vector3(0, 80, 0));
   scene.add(rimLight);
 
-  // Horizon-matched exponential fog (intensifies smoothly inside planetary atmospheres)
+  // Ultra-clear horizon-matched exponential fog (preserves crisp distant mountains & oceans inside atmosphere)
   const baseFogColor = new THREE.Color('#040812');
-  const fog = new THREE.FogExp2(baseFogColor, 0.000042);
+  const fog = new THREE.FogExp2(baseFogColor, 0.000006);
   scene.fog = fog;
   scene.background = baseFogColor.clone();
   scene.add(group);
@@ -342,11 +374,12 @@ export function createSpaceEnvironment(
     cameraPos: THREE.Vector3,
     time: number,
     atmoColor: THREE.Color | null,
-    atmoFactor: number
+    atmoFactor: number,
+    planetUp?: THREE.Vector3 | null
   ) => {
     skyDome.position.copy(cameraPos);
     starBundle.pts.position.copy(cameraPos);
-    sunDisc.position.copy(cameraPos).addScaledVector(sunDirection, 10500);
+    sunDisc.position.copy(cameraPos).addScaledVector(sunDirection, 125000);
     skyMat.uniforms.uTime.value = time;
     starBundle.mat.uniforms.uTime.value = time;
 
@@ -355,17 +388,34 @@ export function createSpaceEnvironment(
     sunLight.target.position.copy(cameraPos);
     sunLight.target.updateMatrixWorld();
 
-    // Space-to-atmosphere visual transition: subtly tint fog & ambient light
-    if (atmoColor && atmoFactor > 0.02) {
-      fog.color.copy(baseFogColor).lerp(atmoColor, atmoFactor * 0.45);
-      fog.density = 0.000042 + atmoFactor * 0.00042;
-      hemiLight.color.set('#4a7cb8').lerp(atmoColor, atmoFactor * 0.55);
-      hemiLight.intensity = 0.36 + atmoFactor * 0.48;
+    // Space-to-atmosphere visual transition: luminous planetary sky dome + clear low-haze perspective
+    if (atmoColor && atmoFactor > 0.01) {
+      const easedAtmo = atmoFactor * atmoFactor * (3 - 2 * atmoFactor);
+      skyMat.uniforms.uAtmoColor.value.copy(atmoColor);
+      skyMat.uniforms.uAtmoFactor.value = easedAtmo;
+      if (planetUp) {
+        skyMat.uniforms.uPlanetUp.value.copy(planetUp);
+      } else {
+        skyMat.uniforms.uPlanetUp.value.set(0, 1, 0);
+      }
+      const sunElev = skyMat.uniforms.uPlanetUp.value.dot(sunDirection);
+      const dayFade = THREE.MathUtils.clamp((sunElev + 0.15) * 1.4, 0, 1);
+      starBundle.mat.uniforms.uVisibility.value = Math.max(0.18, 1.0 - easedAtmo * dayFade * 0.78);
+
+      fog.color.copy(baseFogColor).lerp(atmoColor, easedAtmo * 0.56);
+      // Keep fog super light so colossal mountain ranges, clouds, and oceans stay sharp inside atmosphere!
+      fog.density = 0.000006 + easedAtmo * 0.00013;
+      hemiLight.color.set('#4a7cb8').lerp(atmoColor, easedAtmo * 0.78);
+      hemiLight.intensity = 0.38 + easedAtmo * 0.92;
+      rimLight.color.set('#4aa6ff').lerp(atmoColor, easedAtmo * 0.45);
     } else {
+      skyMat.uniforms.uAtmoFactor.value = 0;
+      starBundle.mat.uniforms.uVisibility.value = 1.0;
       fog.color.copy(baseFogColor);
-      fog.density = 0.000042;
+      fog.density = 0.000006;
       hemiLight.color.set('#4a7cb8');
       hemiLight.intensity = 0.36;
+      rimLight.color.set('#4aa6ff');
     }
   };
 

@@ -29,15 +29,25 @@ function createAsteroidVariantGeometry(seed: number, detail: number): THREE.Buff
   return geom;
 }
 
+export interface AsteroidColliderSpec {
+  id: string;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+}
+
 export interface AsteroidFieldManager {
   group: THREE.Group;
+  colliders: AsteroidColliderSpec[];
   update: (time: number, playerPos: THREE.Vector3) => void;
   dispose: () => void;
 }
 
 /**
  * Renders multiple deterministic procedural asteroid belts using 4 distinct irregular
- * rock geometry variants via InstancedMesh with mineral color variation and sector culling.
+ * rock geometry variants via InstancedMesh with mineral color variation, sector culling,
+ * and Rapier3D rigid-body collider specs for authentic asteroid crash physics.
  */
 export function createAsteroidFields(
   belts: readonly AsteroidBeltConfig[],
@@ -45,6 +55,7 @@ export function createAsteroidFields(
   maxAnisotropy = 4
 ): AsteroidFieldManager {
   const group = new THREE.Group();
+  const colliders: AsteroidColliderSpec[] = [];
   const textures = getProceduralTextures(maxAnisotropy);
   const detail = quality === 'HIGH' ? 2 : 1;
   const countScale = quality === 'HIGH' ? 1.0 : quality === 'MEDIUM' ? 0.7 : 0.45;
@@ -85,12 +96,25 @@ export function createAsteroidFields(
         const angle = rand() * Math.PI * 2;
         const r = belt.innerRadius + rand() * (belt.outerRadius - belt.innerRadius);
         const y = (rand() - 0.5) * belt.thickness;
-        dummy.position.set(Math.cos(angle) * r, y, Math.sin(angle) * r);
+        const lx = Math.cos(angle) * r;
+        const lz = Math.sin(angle) * r;
+        dummy.position.set(lx, y, lz);
         dummy.rotation.set(rand() * Math.PI, rand() * Math.PI, rand() * Math.PI);
         const scale = 3.5 + Math.pow(rand(), 2.2) * 24;
         dummy.scale.setScalar(scale);
         dummy.updateMatrix();
         inst.setMatrixAt(i, dummy.matrix);
+
+        // Register solid Rapier3D physics colliders for medium & large asteroids
+        if (scale >= 8.5 && colliders.length < 160) {
+          colliders.push({
+            id: `${belt.id}-${vIdx}-${i}`,
+            x: belt.center[0] + lx,
+            y: belt.center[1] + y,
+            z: belt.center[2] + lz,
+            radius: scale * 0.88,
+          });
+        }
 
         tint.set(mineralTints[Math.floor(rand() * mineralTints.length)]);
         tint.offsetHSL(0, 0, (rand() - 0.5) * 0.08);
@@ -103,7 +127,7 @@ export function createAsteroidFields(
     }
 
     group.add(container);
-    const cullDist = belt.outerRadius + 2800;
+    const cullDist = belt.outerRadius + 4600;
     beltGroups.push({
       container,
       center: new THREE.Vector3(belt.center[0], belt.center[1], belt.center[2]),
@@ -111,14 +135,12 @@ export function createAsteroidFields(
     });
   }
 
-  const update = (time: number, playerPos: THREE.Vector3) => {
+  // Keep belts stationary in world space so Rapier3D static asteroid colliders match visual rock positions 1:1
+  const update = (_time: number, playerPos: THREE.Vector3) => {
     for (let i = 0; i < beltGroups.length; i++) {
       const b = beltGroups[i];
       const distSq = b.center.distanceToSquared(playerPos);
       b.container.visible = distSq < b.cullDistSq;
-      if (b.container.visible) {
-        b.container.rotation.y = time * (0.008 + i * 0.003);
-      }
     }
   };
 
@@ -127,5 +149,5 @@ export function createAsteroidFields(
     material.dispose();
   };
 
-  return { group, update, dispose };
+  return { group, colliders, update, dispose };
 }

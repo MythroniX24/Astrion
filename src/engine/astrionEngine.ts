@@ -5,30 +5,66 @@ import { ShaderPass } from 'three/addons/postprocessing/ShaderPass.js';
 import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 import { LIVERY_SPECS, SHIP_SPECS } from '../../shared/constants/ships';
 import {
+  DEFAULT_PLANETARY_SYSTEM,
   SPAWN_POINTS,
   UNIVERSE_ASTEROID_BELTS,
-  UNIVERSE_PLANETS,
   UNIVERSE_STATIONS,
 } from '../../shared/constants/universe';
+import { samplePlanetElevationOnly } from '../../shared/math/noise';
+import {
+  createInitialChaseCameraState,
+  stepHybridChaseCamera,
+  type CameraObstacleSphere,
+  type HybridChaseCameraState,
+} from '../../shared/physics/chaseCamera';
 import { computeDamageFeedback } from '../../shared/physics/damageFeedback';
+import {
+  createInitialBankingState,
+  stepDynamicBanking,
+  type DynamicBankingState,
+} from '../../shared/physics/dynamicBanking';
 import {
   createInitialFlightState,
   stepFlightPhysics,
   type FlightInput,
   type FlightState,
 } from '../../shared/physics/flightPhysics';
+import {
+  evaluateCelestialFields,
+  initRapierPhysics,
+  RapierSpaceWorld,
+  resolveElasticShipCollision,
+  type StaticObstacleSpec,
+} from '../../shared/physics/rapierSpacePhysics';
+import {
+  applyCollisionModularDamage,
+  applyFieldEmergencyRepair,
+  applyStationRepairTick,
+  applyThermalHazardDamage,
+  buildShipDamageHudSnapshot,
+  computeDamageFlightModifiers,
+  createInitialShipDamageState,
+  type ShipDamageState,
+} from '../../shared/physics/shipDamageSystem';
+import { predictOrbitalTrajectory3D } from '../../shared/physics/astrodynamicsEngine';
 import type {
   CombatEventBanner,
+  FlightMode,
   GameMode,
   GamePhase,
   GameSettings,
   HudSnapshot,
   LiveryId,
+  PlanetarySystemConfig,
   QualityLevel,
   RadarContact,
   RemotePilotState,
   ShipId,
 } from '../../shared/types/game';
+import {
+  generatePlanetarySystem,
+  stepOrbitalSystem,
+} from '../../shared/universe/planetarySystemGenerator';
 import { SoundEngine } from '../audio/soundEngine';
 import { MultiplayerClient } from '../multiplayer/networkClient';
 import { PlanetManager } from '../planets/planetManager';
@@ -99,6 +135,7 @@ export interface TouchInputState {
 }
 
 const ChromaticDamageShader = {
+  name: 'astrion-chromatic-damage',
   uniforms: {
     tDiffuse: { value: null },
     uChromaticOffset: { value: 0.0 },
@@ -122,26 +159,25 @@ const ChromaticDamageShader = {
     void main() {
       if (uChromaticOffset <= 0.0001 && uDamageIntensity <= 0.001) {
         gl_FragColor = texture2D(tDiffuse, vUv);
-        return;
+      } else {
+        vec2 centered = vUv - vec2(0.5);
+        float dist = length(centered) * 1.4142;
+        // Keep center crosshair razor-sharp; intensify radial RGB split toward screen edges
+        float edgeMask = smoothstep(0.28, 0.98, dist);
+        vec2 dir = dist > 0.0001 ? normalize(centered) : vec2(0.0);
+        float pulse = 0.88 + 0.12 * sin(uTime * (6.0 + uDamageIntensity * 10.0));
+        vec2 offset = dir * uChromaticOffset * edgeMask * pulse;
+
+        float r = texture2D(tDiffuse, clamp(vUv + offset, 0.0, 1.0)).r;
+        float g = texture2D(tDiffuse, vUv).g;
+        float b = texture2D(tDiffuse, clamp(vUv - offset, 0.0, 1.0)).b;
+
+        vec3 col = vec3(r, g, b);
+        // Subtle combat crimson screen-edge stress vignette
+        float vig = pow(max(edgeMask, 0.0001), 1.75) * uDamageIntensity * 0.42 * pulse;
+        col = mix(col, vec3(0.88, 0.08, 0.18), vig);
+        gl_FragColor = vec4(col, 1.0);
       }
-
-      vec2 centered = vUv - vec2(0.5);
-      float dist = length(centered) * 1.4142;
-      // Keep center crosshair razor-sharp; intensify radial RGB split toward screen edges
-      float edgeMask = smoothstep(0.28, 0.98, dist);
-      vec2 dir = dist > 0.0001 ? normalize(centered) : vec2(0.0);
-      float pulse = 0.88 + 0.12 * sin(uTime * (6.0 + uDamageIntensity * 10.0));
-      vec2 offset = dir * uChromaticOffset * edgeMask * pulse;
-
-      float r = texture2D(tDiffuse, clamp(vUv + offset, 0.0, 1.0)).r;
-      float g = texture2D(tDiffuse, vUv).g;
-      float b = texture2D(tDiffuse, clamp(vUv - offset, 0.0, 1.0)).b;
-
-      vec3 col = vec3(r, g, b);
-      // Subtle combat crimson screen-edge stress vignette
-      float vig = pow(edgeMask, 1.75) * uDamageIntensity * 0.42 * pulse;
-      col = mix(col, vec3(0.88, 0.08, 0.18), vig);
-      gl_FragColor = vec4(col, 1.0);
     }
   `,
 };
@@ -155,6 +191,7 @@ const _q1 = new THREE.Quaternion();
 const _q2 = new THREE.Quaternion();
 const _m1 = new THREE.Matrix4();
 const _atmoColor = new THREE.Color();
+const _planetUp = new THREE.Vector3(0, 1, 0);
 const _forwardLocal = new THREE.Vector3(0, 0, -1);
 const _upLocal = new THREE.Vector3(0, 1, 0);
 const _lockWorldPos = new THREE.Vector3();
@@ -184,12 +221,29 @@ export class AstrionEngine {
   private bloomPass: UnrealBloomPass | null = null;
   private chromaticPass: ShaderPass | null = null;
   private readonly spaceEnv: SpaceEnvironmentRig;
-  private readonly planetManager: PlanetManager;
+  private planetarySystem: PlanetarySystemConfig;
+  private planetManager: PlanetManager;
   private readonly stations: SpaceStationInstance[] = [];
   private asteroidFields: AsteroidFieldManager;
   private readonly effects: ShipEffectsSystem;
   public readonly sound = new SoundEngine();
   private readonly network: MultiplayerClient;
+
+  // Live 3D Predicted Orbital Trajectory Ribbon & Spatial PE / AP / Impact Markers
+  private readonly orbitTrajectoryGroup = new THREE.Group();
+  private readonly orbitTrajectoryBuffer = new Float32Array(96 * 3);
+  private readonly orbitTrajectoryGeometry = new THREE.BufferGeometry();
+  private readonly orbitTrajectoryMaterial = new THREE.LineBasicMaterial({
+    color: 0x06b6d4,
+    transparent: true,
+    opacity: 0.68,
+    depthWrite: false,
+  });
+  private readonly orbitTrajectoryLine: THREE.Line;
+  private readonly peMarker: THREE.Sprite;
+  private readonly apMarker: THREE.Sprite;
+  private readonly impactMarker: THREE.Sprite;
+  private orbitPredictAccum = 0;
 
   // Player state
   private phase: GamePhase = 'title';
@@ -200,12 +254,19 @@ export class AstrionEngine {
   private callsign = 'VANGUARD-01';
   private playerModel: SpaceshipBuildResult;
   private flight: FlightState;
+  private shipDamage: ShipDamageState = createInitialShipDamageState();
+  private rapierWorld: RapierSpaceWorld | null = null;
+  private crashDamageCooldown = 0;
+  private repairBannerCooldown = 0;
+  private lavaWarningCooldown = 0;
+  private damageSmokeAccum = 0;
   private shield = 120;
   private hull = 100;
   private lastDamagedTime = 0;
   private radarRange = 2200;
   private weaponCooldown = 0;
   private weaponHeat = 0;
+  private weaponOverheated = false;
   private weaponBarrelToggle = 0;
   private playerKills = 0;
   private playerDeaths = 0;
@@ -222,9 +283,16 @@ export class AstrionEngine {
   private readonly remoteShips = new Map<string, RemoteShipEntity>();
   private readonly drones: CombatDroneEntity[] = [];
 
-  // Camera & Juice
+  // Camera, Dynamic Visual Banking & Juice
   private readonly camPos = new THREE.Vector3(0, 26, 22);
   private readonly camLook = new THREE.Vector3(0, 18, -30);
+  private bankingState: DynamicBankingState = createInitialBankingState();
+  private chaseCamState: HybridChaseCameraState = createInitialChaseCameraState(
+    { x: 0, y: 24, z: 0 },
+    { x: 0, y: 0, z: 0, w: 1 }
+  );
+  private readonly cameraObstacles: CameraObstacleSphere[] = [];
+  private weaponMuzzleFlash = 0;
   private cameraShakeTrauma = 0;
   private hitImpactPulse = 0;
   private hitstopTimer = 0;
@@ -233,6 +301,15 @@ export class AstrionEngine {
   private eventSeq = 1;
   private recentEvent: CombatEventBanner | null = null;
   private recentEventTimer = 0;
+
+  // Optional non-interfering empty-canvas touch/right-drag camera orbit
+  private orbitPointerId: number | null = null;
+  private orbitLastX = 0;
+  private orbitLastY = 0;
+  private orbitDeltaYaw = 0;
+  private orbitDeltaPitch = 0;
+  private testTurnOverride: { yaw: number; pitch: number; boost: boolean; timer: number } | null = null;
+  private testFireActive = false;
 
   // Input state
   private readonly keys = new Set<string>();
@@ -247,7 +324,7 @@ export class AstrionEngine {
     lookX: 0,
     lookY: 0,
     roll: 0,
-    throttleSlider: 0.15,
+    throttleSlider: 0,
     boost: false,
     brake: false,
     fire: false,
@@ -258,6 +335,8 @@ export class AstrionEngine {
   private frameId = 0;
   private lastFrameMs = performance.now();
   private elapsedTime = 0;
+  private physicsAccum = 0;
+  private touchdownDustAccum = 0;
   private hudEmitAccum = 0;
   private netEmitAccum = 0;
   private particleAccum = 0;
@@ -287,10 +366,11 @@ export class AstrionEngine {
 
     this.isSoftwareGl = detectSoftwareGl();
 
-    // 1. WebGL2 Renderer with software-WebGL guard & ACES filmic tone mapping
+    // 1. WebGL2 Renderer with Logarithmic Depth Buffer (eliminates distant colossal planet Z-fighting!)
     this.renderer = new THREE.WebGLRenderer({
       antialias: !this.isSoftwareGl && initialSettings.quality !== 'LOW',
       powerPreference: 'high-performance',
+      logarithmicDepthBuffer: true,
     });
     this.renderer.outputColorSpace = THREE.SRGBColorSpace;
     this.renderer.toneMapping = THREE.ACESFilmicToneMapping;
@@ -312,9 +392,9 @@ export class AstrionEngine {
     this.renderer.domElement.dataset.testid = 'astrion-canvas';
     container.appendChild(this.renderer.domElement);
 
-    // 2. Scene, Camera & Space-Tuned PBR Reflection Map
+    // 2. Scene, Camera (220,000m cosmic far plane with log-depth precision for colossal planets)
     this.scene = new THREE.Scene();
-    this.camera = new THREE.PerspectiveCamera(64, w / h, 0.5, 22000);
+    this.camera = new THREE.PerspectiveCamera(60, w / h, 0.5, 220000);
 
     // Optional GPU Bloom Post-Processing (strictly skipped on software WebGL & LOW quality)
     this.configurePostProcessing(w, h);
@@ -324,8 +404,9 @@ export class AstrionEngine {
     this.spaceEnv = createSpaceEnvironment(this.scene, this.settings.quality, this.isSoftwareGl);
     this.envTexture = createSpacePmremEnvironment(this.renderer, this.spaceEnv.sunDirection);
     this.scene.environment = this.envTexture;
+    this.planetarySystem = generatePlanetarySystem(DEFAULT_PLANETARY_SYSTEM.seed);
     this.planetManager = new PlanetManager(
-      UNIVERSE_PLANETS,
+      this.planetarySystem.planets,
       this.spaceEnv.sunDirection,
       this.settings.quality,
       maxAniso
@@ -336,6 +417,12 @@ export class AstrionEngine {
       const station = buildSpaceStation(stCfg, maxAniso);
       this.stations.push(station);
       this.scene.add(station.group);
+      this.cameraObstacles.push({
+        x: stCfg.position[0],
+        y: stCfg.position[1],
+        z: stCfg.position[2],
+        radius: 62 * stCfg.scale,
+      });
     }
 
     this.asteroidFields = createAsteroidFields(UNIVERSE_ASTEROID_BELTS, this.settings.quality, maxAniso);
@@ -344,6 +431,29 @@ export class AstrionEngine {
     // 4. Pooled Ship Visual Effects (Particles, Laser Bolts, Speed Streaks)
     this.effects = new ShipEffectsSystem(this.settings.quality);
     this.scene.add(this.effects.group);
+
+    // 4b. Live 3D Predicted Orbital Trajectory Curve & Periapsis (PE) / Apoapsis (AP) Spatial Nodes
+    this.orbitTrajectoryGeometry.setAttribute(
+      'position',
+      new THREE.BufferAttribute(this.orbitTrajectoryBuffer, 3)
+    );
+    this.orbitTrajectoryGeometry.setDrawRange(0, 0);
+    this.orbitTrajectoryLine = new THREE.Line(
+      this.orbitTrajectoryGeometry,
+      this.orbitTrajectoryMaterial
+    );
+    this.orbitTrajectoryLine.frustumCulled = false;
+    this.peMarker = this.createApsisMarkerSprite('PE', '#06b6d4');
+    this.apMarker = this.createApsisMarkerSprite('AP', '#38bdf8');
+    this.impactMarker = this.createApsisMarkerSprite('IMP', '#f59e0b');
+    this.orbitTrajectoryGroup.add(
+      this.orbitTrajectoryLine,
+      this.peMarker,
+      this.apMarker,
+      this.impactMarker
+    );
+    this.orbitTrajectoryGroup.visible = false;
+    this.scene.add(this.orbitTrajectoryGroup);
 
     // 5. Player Hero Spaceship
     this.flight = createInitialFlightState([0, 24, 0]);
@@ -360,6 +470,16 @@ export class AstrionEngine {
     const spec = SHIP_SPECS[this.shipId];
     this.shield = spec.stats.maxShield;
     this.hull = spec.stats.maxHull;
+
+    // 5b. Boot Real 3D Rigid-Body Physics Engine (@dimforge/rapier3d-compat from github.com/dimforge/rapier.js)
+    void initRapierPhysics()
+      .then(() => {
+        if (this.destroyed) return;
+        this.rebuildRapierWorld();
+      })
+      .catch((err) => {
+        console.warn('Rapier3D WASM init fell back to Newtonian solver:', err);
+      });
 
     // 6. Autonomous AI Combat Drones (3 distinct archetypes with visible [DRONE] designation)
     this.spawnCombatDrones();
@@ -430,6 +550,44 @@ export class AstrionEngine {
 
     this.lastFrameMs = performance.now();
     this.scheduleNextFrame();
+  }
+
+  private rebuildRapierWorld() {
+    if (this.rapierWorld) {
+      this.rapierWorld.dispose();
+      this.rapierWorld = null;
+    }
+    const shipMass = SHIP_SPECS[this.shipId].stats.mass;
+    const world = new RapierSpaceWorld(this.flight.position, this.flight.velocity, shipMass);
+    const obstacles: StaticObstacleSpec[] = [];
+    for (const stCfg of UNIVERSE_STATIONS) {
+      obstacles.push({
+        id: stCfg.name,
+        kind: 'station',
+        x: stCfg.position[0],
+        y: stCfg.position[1],
+        z: stCfg.position[2],
+        radius: 54 * stCfg.scale,
+      });
+    }
+    for (const ast of this.asteroidFields.colliders) {
+      obstacles.push({
+        id: ast.id,
+        kind: 'asteroid',
+        x: ast.x,
+        y: ast.y,
+        z: ast.z,
+        radius: ast.radius,
+      });
+    }
+    world.addStaticObstacles(obstacles);
+    world.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.rapierWorld = world;
   }
 
   private configurePostProcessing(width: number, height: number) {
@@ -601,20 +759,29 @@ export class AstrionEngine {
       this.mouseDown = false;
       this.mouseSteerX = 0;
       this.mouseSteerY = 0;
+      this.orbitPointerId = null;
+      this.orbitDeltaYaw = 0;
+      this.orbitDeltaPitch = 0;
       this.matchOutcome = null;
-      // Snap camera smoothly behind ship on transition from Title
-      const shipPos = _v1.set(this.flight.position.x, this.flight.position.y, this.flight.position.z);
-      const shipQuat = _q1.set(
-        this.flight.quaternion.x,
-        this.flight.quaternion.y,
-        this.flight.quaternion.z,
-        this.flight.quaternion.w
+      this.bankingState = createInitialBankingState();
+      this.chaseCamState = createInitialChaseCameraState(
+        this.flight.position,
+        this.flight.quaternion
       );
-      this.camPos.copy(shipPos).add(_v2.set(0, 5.2, 16.5).applyQuaternion(shipQuat));
-      this.camLook.copy(shipPos).add(_v2.set(0, 1.2, -32).applyQuaternion(shipQuat));
+      this.camPos.set(
+        this.chaseCamState.position.x,
+        this.chaseCamState.position.y,
+        this.chaseCamState.position.z
+      );
+      this.camLook.set(
+        this.chaseCamState.lookAt.x,
+        this.chaseCamState.lookAt.y,
+        this.chaseCamState.lookAt.z
+      );
     } else {
       this.keys.clear();
       this.mouseDown = false;
+      this.orbitPointerId = null;
       if (document.pointerLockElement === this.renderer.domElement) {
         document.exitPointerLock?.();
       }
@@ -659,11 +826,24 @@ export class AstrionEngine {
       this.mode === 'open-world' ? [0, 24, 0] : [sp.position[0], sp.position[1], sp.position[2]];
 
     this.flight = createInitialFlightState(startPos);
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.bankingState = createInitialBankingState();
+    this.chaseCamState = createInitialChaseCameraState(this.flight.position, this.flight.quaternion);
     const spec = SHIP_SPECS[this.shipId];
     this.shield = spec.stats.maxShield;
     this.hull = spec.stats.maxHull;
+    this.shipDamage = createInitialShipDamageState();
     this.weaponHeat = 0;
-    this.touchInput.throttleSlider = 0.15;
+    this.weaponOverheated = false;
+    this.weaponMuzzleFlash = 0;
+    this.crashDamageCooldown = 0.15;
+    this.physicsAccum = 0;
+    this.touchInput.throttleSlider = 0;
     this.playerModel.root.visible = true;
     this.playerModel.root.position.set(startPos[0], startPos[1], startPos[2]);
     this.playerModel.root.quaternion.set(0, 0, 0, 1);
@@ -709,17 +889,26 @@ export class AstrionEngine {
     const spec = SHIP_SPECS[this.shipId];
     this.shield = spec.stats.maxShield;
     this.hull = spec.stats.maxHull;
+    this.rapierWorld?.setShipMass(spec.stats.mass);
   }
 
   public updateSettings(next: GameSettings) {
     const qualityChanged = next.quality !== this.settings.quality;
     const autoLevelChanged = next.autoLevel !== this.settings.autoLevel;
+    const flightModeChanged = next.flightMode !== this.settings.flightMode;
     const mutedChanged = next.muted !== this.settings.muted;
     this.settings = { ...next };
     this.sound.setMuted(next.muted);
     this.sound.setVolume(next.masterVolume);
 
-    if (autoLevelChanged && this.phase === 'playing') {
+    if (flightModeChanged && this.phase === 'playing') {
+      this.pushEvent(
+        next.flightMode === 'advanced'
+          ? 'Flight Mode · ADVANCED (True 6DOF Inertia)'
+          : 'Flight Mode · ASSISTED (Stabilized)',
+        'info'
+      );
+    } else if (autoLevelChanged && this.phase === 'playing') {
       this.pushEvent(`Auto-Level Assist ${next.autoLevel ? 'Enabled' : 'Disabled'}`, 'info');
     } else if (mutedChanged && this.phase === 'playing') {
       this.pushEvent(next.muted ? 'Cockpit Audio Muted' : 'Cockpit Audio Active', 'info');
@@ -741,6 +930,9 @@ export class AstrionEngine {
         this.renderer.capabilities.getMaxAnisotropy()
       );
       this.scene.add(this.asteroidFields.group);
+      if (this.rapierWorld) {
+        this.rebuildRapierWorld();
+      }
       this.rebuildPlayerShip();
     }
     this.emitHud();
@@ -786,19 +978,360 @@ export class AstrionEngine {
     this.emitHud();
   }
 
-  public warpNearPlanet(planetId: string) {
-    const planet = UNIVERSE_PLANETS.find((p) => p.id === planetId);
-    if (!planet) return;
-    // Place ship cleanly above atmosphere looking across the sunlit horizon
-    const offsetDist = planet.radius + 135;
-    const px = planet.position[0] + offsetDist * 0.45;
-    const py = planet.position[1] + offsetDist * 0.45;
-    const pz = planet.position[2] + offsetDist * 0.78;
-    this.flight.position = { x: px, y: py, z: pz };
-    this.flight.velocity = { x: 0, y: 0, z: -65 };
-    this.flight.quaternion = { x: 0, y: 0, z: 0, w: 1 };
-    this.pushEvent(`Hyper-Jump Complete · Approaching ${planet.name}`, 'discovery');
+  public toggleFlightMode(): FlightMode {
+    const next: FlightMode = this.settings.flightMode === 'advanced' ? 'assisted' : 'advanced';
+    this.settings.flightMode = next;
+    this.pushEvent(
+      next === 'advanced'
+        ? 'Flight Mode · ADVANCED (True 6DOF Inertia)'
+        : 'Flight Mode · ASSISTED (Stabilized)',
+      'info'
+    );
+    this.emitHud();
+    return next;
+  }
+
+  public setTurnForTest(yaw: number, pitch = 0, boost = false, durationSec = 1.6) {
+    this.testTurnOverride = {
+      yaw: THREE.MathUtils.clamp(yaw, -1, 1),
+      pitch: THREE.MathUtils.clamp(pitch, -1, 1),
+      boost,
+      timer: Math.max(0.1, durationSec),
+    };
+  }
+
+  public setFireForTest(active: boolean) {
+    this.testFireActive = active;
+  }
+
+  public triggerCrashTest(impactSpeed = 72, glancing = false) {
+    // Simulates a real planetary impact through the exact same angle-aware modular crash pipeline
+    this.crashDamageCooldown = 0;
+    const normalSpeed = glancing ? impactSpeed * 0.28 : impactSpeed * 0.92;
+    const tangentialSpeed = glancing ? impactSpeed * 0.96 : impactSpeed * 0.35;
+    const dmg = Math.round((normalSpeed - 10) * 0.95 + (normalSpeed - 10) * (normalSpeed - 10) * 0.025);
+    this.applyCrashImpact({
+      kind: 'terrain',
+      impactSpeed,
+      normalSpeed,
+      tangentialSpeed,
+      isGlancing: glancing,
+      damage: Math.max(8, dmg),
+      lethal: false,
+      point: { ...this.flight.position },
+      normal: glancing ? { x: 0.72, y: 0.69, z: 0 } : { x: 0, y: 1, z: 0 },
+      label: 'Aurelia Prime Surface',
+    });
+  }
+
+  public triggerFieldRepair(): boolean {
+    if (this.shipDamage.overallLevel === 'NOMINAL' && this.hull >= SHIP_SPECS[this.shipId].stats.maxHull - 1) {
+      this.pushEvent('All Ship Systems Nominal', 'info');
+      this.emitHud();
+      return false;
+    }
+    if (this.shipDamage.fieldRepairCooldownSec > 0.05) {
+      this.pushEvent(
+        `Field Nanite Repair Cooldown · ${Math.ceil(this.shipDamage.fieldRepairCooldownSec)}S`,
+        'warning'
+      );
+      this.emitHud();
+      return false;
+    }
+    const spec = SHIP_SPECS[this.shipId];
+    const { nextState, restoredHullFraction } = applyFieldEmergencyRepair(this.shipDamage);
+    this.shipDamage = nextState;
+    this.hull = Math.max(this.hull, Math.round(spec.stats.maxHull * restoredHullFraction));
+    this.shield = Math.max(this.shield, Math.round(spec.stats.maxShield * 0.35));
+    // Damp runaway collision tumble so the pilot regains control cleanly
+    this.flight.angularVelocity = {
+      x: this.flight.angularVelocity.x * 0.25,
+      y: this.flight.angularVelocity.y * 0.25,
+      z: this.flight.angularVelocity.z * 0.25,
+    };
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
     this.sound.playDiscovery();
+    this.pushEvent('FIELD EMERGENCY REPAIR · SYSTEMS RESTORED TO 62%', 'discovery');
+    this.emitHud();
+    return true;
+  }
+
+  public triggerEmergencyStabilize() {
+    this.flight.angularVelocity = {
+      x: this.flight.angularVelocity.x * 0.12,
+      y: this.flight.angularVelocity.y * 0.12,
+      z: this.flight.angularVelocity.z * 0.12,
+    };
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.pushEvent('BACKUP GYRO STABILIZER · TUMBLE DAMPED', 'info');
+    this.emitHud();
+  }
+
+  public triggerEmergencyTow() {
+    // Player-initiated manual Emergency Tow to Astrion Citadel (preserves all XP, credits, discoveries)
+    const st = UNIVERSE_STATIONS[0];
+    const towPos: [number, number, number] = st
+      ? [st.position[0] + 45, st.position[1] + 24, st.position[2] + 95]
+      : [0, 24, 0];
+    this.flight = createInitialFlightState(towPos);
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.bankingState = createInitialBankingState();
+    this.chaseCamState = createInitialChaseCameraState(this.flight.position, this.flight.quaternion);
+    const spec = SHIP_SPECS[this.shipId];
+    this.shield = spec.stats.maxShield;
+    this.hull = spec.stats.maxHull;
+    this.shipDamage = createInitialShipDamageState();
+    this.touchInput.throttleSlider = 0;
+    this.playerModel.root.position.set(towPos[0], towPos[1], towPos[2]);
+    this.playerModel.root.quaternion.set(0, 0, 0, 1);
+    this.sound.playDiscovery();
+    this.pushEvent('EMERGENCY TOW COMPLETE · DOCKED AT ASTRION CITADEL', 'discovery');
+    this.emitHud();
+  }
+
+  public getActiveSystem(): PlanetarySystemConfig {
+    return this.planetarySystem;
+  }
+
+  public loadPlanetarySystem(seed: number): PlanetarySystemConfig {
+    const cleanSeed = Math.max(1, Math.floor(Math.abs(seed)) || DEFAULT_PLANETARY_SYSTEM.seed);
+    const nextSystem = generatePlanetarySystem(cleanSeed);
+    this.scene.remove(this.planetManager.group);
+    this.planetManager.dispose();
+
+    const maxAniso = this.renderer.capabilities.getMaxAnisotropy();
+    this.planetarySystem = nextSystem;
+    this.planetManager = new PlanetManager(
+      this.planetarySystem.planets,
+      this.spaceEnv.sunDirection,
+      this.settings.quality,
+      maxAniso
+    );
+    this.scene.add(this.planetManager.group);
+
+    // Warp near the new star system's primary habitable or innermost major planet
+    const primaryPlanet =
+      nextSystem.planets.find((p) => !p.isMoon && (p.hasOcean || p.hasVegetation)) ||
+      nextSystem.planets.find((p) => !p.isMoon) ||
+      nextSystem.planets[0];
+
+    if (primaryPlanet) {
+      this.warpNearPlanet(primaryPlanet.id);
+    }
+    this.pushEvent(
+      `CHARGED HYPERDRIVE · ${nextSystem.name.toUpperCase()} (SEED ${cleanSeed})`,
+      'discovery'
+    );
+    this.emitHud();
+    return nextSystem;
+  }
+
+  public setShipForTest(shipId: ShipId) {
+    this.setLoadout(shipId, this.liveryId, this.callsign);
+  }
+
+  public getTelemetryForTest() {
+    let activePlayerProjectiles = 0;
+    for (const pr of this.effects.projectiles) {
+      if (pr.active && pr.isPlayer) activePlayerProjectiles++;
+    }
+    const spec = SHIP_SPECS[this.shipId];
+    return {
+      phase: this.phase,
+      flightMode: this.settings.flightMode,
+      shipId: this.shipId,
+      shipMass: spec.stats.mass,
+      rapierReady: Boolean(this.rapierWorld),
+      rapierObstacles: this.rapierWorld?.getObstacleCount() ?? 0,
+      speed: Math.round(this.flight.speed),
+      visualBankDeg: Number(this.bankingState.angleDeg.toFixed(1)),
+      visualRootZ: Number(this.playerModel.visualRoot.position.z.toFixed(4)),
+      cameraFov: Number(this.camera.fov.toFixed(1)),
+      cameraDistance: Number(this.chaseCamState.distance.toFixed(2)),
+      altitude: Math.round(this.flight.surfaceAltitude),
+      inAtmosphere: this.flight.inAtmosphere,
+      atmospherePct: Math.round(this.flight.atmosphereFactor * 100),
+      gravityPull: Number(this.flight.gravityPull.toFixed(2)),
+      sideslipDeg: Number((((this.flight.sideslipRad ?? 0) * 180) / Math.PI).toFixed(2)),
+      aoaDeg: Number((((this.flight.aoaRad ?? 0) * 180) / Math.PI).toFixed(2)),
+      onGround: Boolean(this.flight.surfaceTouchdown),
+      gearCompressionPct: Math.round((this.flight.gearCompressionRatio ?? 0) * 100),
+      nearestPlanetId: this.flight.nearestPlanetId,
+      velocity: {
+        x: Number(this.flight.velocity.x.toFixed(2)),
+        y: Number(this.flight.velocity.y.toFixed(2)),
+        z: Number(this.flight.velocity.z.toFixed(2)),
+      },
+      orbitalState: this.flight.orbitalState,
+      circularOrbitSpeed: Math.round(this.flight.circularOrbitSpeed),
+      escapeVelocity: Math.round(this.flight.escapeVelocity),
+      reentryHeat: Math.round(this.flight.reentryHeat * 100),
+      overOcean: this.flight.overOcean,
+      overLava: this.flight.overLava,
+      hull: Math.round(this.hull),
+      shield: Math.round(this.shield),
+      weaponHeat: Math.round(this.weaponHeat),
+      activePlayerProjectiles,
+      systemSeed: this.planetarySystem.seed,
+      systemName: this.planetarySystem.name,
+      planetCount: this.planetarySystem.planets.length,
+      activeVegetationCount: this.planetManager.getActiveVegetationCount(),
+      shipDamage: buildShipDamageHudSnapshot(this.shipDamage),
+    };
+  }
+
+  public warpNearPlanet(planetId: string) {
+    const planet = this.planetarySystem.planets.find((p) => p.id === planetId);
+    if (!planet) return;
+    // Place on the sunlit side (aligned with sunDirection ~ [0.68, 0.36, 0.64])
+    const dirX = 0.56;
+    const dirY = 0.44;
+    const dirZ = 0.70;
+    const len = Math.hypot(dirX, dirY, dirZ);
+    const nx = dirX / len;
+    const ny = dirY / len;
+    const nz = dirZ / len;
+
+    const probePos = {
+      x: planet.position[0] + nx * (planet.radius + 50),
+      y: planet.position[1] + ny * (planet.radius + 50),
+      z: planet.position[2] + nz * (planet.radius + 50),
+    };
+    const fields = evaluateCelestialFields(probePos, [planet]);
+    // Drop smoothly into the dense lower-mid sunlit atmosphere looking down across continents, clouds & oceans!
+    const atmoDepth = Math.max(160, (planet.atmosphereRadius - planet.radius) * 0.24);
+    const orbitRadius = fields.surfaceRadius + atmoDepth;
+
+    const px = planet.position[0] + nx * orbitRadius;
+    const py = planet.position[1] + ny * orbitRadius;
+    const pz = planet.position[2] + nz * orbitRadius;
+
+    // Orient ship horizontally skimming across the sunlit planet horizon & terrain
+    const up = _v1.set(nx, ny, nz);
+    const tangent = _v2.set(-nz, 0, nx).normalize();
+    const forward = _v3.copy(tangent).normalize();
+    _m1.lookAt(_v4.set(0, 0, 0), forward, up);
+    _q1.setFromRotationMatrix(_m1);
+
+    this.flight.position = { x: px, y: py, z: pz };
+    this.flight.velocity = {
+      x: forward.x * 115,
+      y: forward.y * 115,
+      z: forward.z * 115,
+    };
+    this.flight.quaternion = { x: _q1.x, y: _q1.y, z: _q1.z, w: _q1.w };
+    this.flight.angularVelocity = { x: 0, y: 0, z: 0 };
+    this.flight.nearestPlanetId = planet.id;
+    this.flight.inAtmosphere = true;
+    this.flight.atmosphereFactor = 0.62;
+    this.flight.surfaceAltitude = atmoDepth;
+    this.flight.cruiseThrottleSlider = 0;
+    this.touchInput.throttleSlider = 0;
+
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.physicsAccum = 0;
+    this.bankingState = createInitialBankingState();
+    this.chaseCamState = createInitialChaseCameraState(this.flight.position, this.flight.quaternion);
+    this.pushEvent(`Atmospheric Entry · ${planet.name}`, 'discovery');
+    this.sound.playDiscovery();
+    this.emitHud();
+  }
+
+  public landOnPlanetSurface(planetId: string) {
+    const planet = this.planetarySystem.planets.find((p) => p.id === planetId);
+    if (!planet) return;
+    const dirX = 0.56;
+    const dirY = 0.44;
+    const dirZ = 0.70;
+    const len = Math.hypot(dirX, dirY, dirZ);
+    const nx = dirX / len;
+    const ny = dirY / len;
+    const nz = dirZ / len;
+
+    // Sample exact terrain surface radius at this unit normal via evaluateCelestialFields
+    const probePos = {
+      x: planet.position[0] + nx * (planet.radius + 50),
+      y: planet.position[1] + ny * (planet.radius + 50),
+      z: planet.position[2] + nz * (planet.radius + 50),
+    };
+    const fields = evaluateCelestialFields(probePos, [planet]);
+    const touchdownRadius = fields.surfaceRadius + 5.2;
+
+    const px = planet.position[0] + nx * touchdownRadius;
+    const py = planet.position[1] + ny * touchdownRadius;
+    const pz = planet.position[2] + nz * touchdownRadius;
+
+    const up = _v1.set(nx, ny, nz);
+    const forward = _v2.set(-nz, 0, nx).normalize();
+    const right = _v3.crossVectors(forward, up).normalize();
+    _m1.lookAt(_v4.set(0, 0, 0), forward, up);
+    _q1.setFromRotationMatrix(_m1);
+
+    // Give initial forward rollout (28 m/s) + sideways skid (18 m/s) + gentle downward sink (-3 m/s)
+    this.flight.position = { x: px, y: py, z: pz };
+    this.flight.velocity = {
+      x: forward.x * 28 + right.x * 18 - nx * 3,
+      y: forward.y * 28 + right.y * 18 - ny * 3,
+      z: forward.z * 28 + right.z * 18 - nz * 3,
+    };
+    this.flight.quaternion = { x: _q1.x, y: _q1.y, z: _q1.z, w: _q1.w };
+    this.flight.angularVelocity = { x: 0, y: 0, z: 0 };
+    this.flight.nearestPlanetId = planet.id;
+    this.flight.cruiseThrottleSlider = 0;
+    this.touchInput.throttleSlider = 0;
+
+    this.rapierWorld?.teleport(
+      this.flight.position,
+      this.flight.velocity,
+      this.flight.quaternion,
+      this.flight.angularVelocity
+    );
+    this.physicsAccum = 0;
+    this.bankingState = createInitialBankingState();
+    this.chaseCamState = createInitialChaseCameraState(this.flight.position, this.flight.quaternion);
+    this.pushEvent(`Surface Touchdown · ${planet.name}`, 'discovery');
+    this.emitHud();
+  }
+
+  public stepPhysicsForTest(frames = 60, dt = 1 / 30) {
+    const spec = SHIP_SPECS[this.shipId];
+    for (let i = 0; i < frames; i++) {
+      if (this.testTurnOverride) {
+        this.testTurnOverride.timer -= dt;
+        if (this.testTurnOverride.timer <= 0) this.testTurnOverride = null;
+      }
+      const input = this.sampleFlightInput();
+      this.flight = stepFlightPhysics(
+        this.flight,
+        input,
+        spec.stats,
+        this.planetarySystem.planets,
+        dt,
+        this.rapierWorld,
+        this.elapsedTime
+      );
+      this.elapsedTime += dt;
+    }
     this.emitHud();
   }
 
@@ -808,8 +1341,6 @@ export class AstrionEngine {
   }
 
   private handlePlayerDefeat(reason: string) {
-    this.playerDeaths += 1;
-    this.callbacks.onProgressionReward(0, 0, 0, 1);
     this.effects.spawnExplosion(
       this.flight.position.x,
       this.flight.position.y,
@@ -819,11 +1350,26 @@ export class AstrionEngine {
       '#38d9ff'
     );
     this.sound.playExplosion();
-    this.pushEvent(reason, 'warning');
     if (this.mode === 'open-world') {
-      // Quick orbital respawn in open world
-      this.respawnPlayer(true);
+      // NEVER automatically respawn in Open World! Leave spacecraft physically disabled / adrift
+      // so the pilot can perform Field Emergency Repair, Stabilize, or request an Emergency Tow.
+      this.hull = Math.max(1, this.hull);
+      this.shipDamage = {
+        ...this.shipDamage,
+        overallLevel: 'DISABLED',
+        disabled: true,
+        modules: {
+          ...this.shipDamage.modules,
+          mainEngines: 0,
+          secondaryEngines: 0,
+        },
+      };
+      this.pushEvent(`${reason} · SHIP DISABLED (PRESS [X] FIELD REPAIR)`, 'warning');
+      this.emitHud();
     } else {
+      this.playerDeaths += 1;
+      this.callbacks.onProgressionReward(0, 0, 0, 1);
+      this.pushEvent(reason, 'warning');
       this.matchOutcome = 'defeat';
       this.setPhase('gameover');
     }
@@ -838,7 +1384,48 @@ export class AstrionEngine {
     window.addEventListener('blur', this.onWindowBlur);
     document.addEventListener('visibilitychange', this.onVisibilityChange);
     document.addEventListener('pointerlockchange', this.onPointerLockChange);
+    // Optional non-interfering camera orbit on empty canvas space (touch drag or right-mouse drag)
+    this.renderer.domElement.addEventListener('pointerdown', this.onCanvasPointerDown);
+    this.renderer.domElement.addEventListener('pointermove', this.onCanvasPointerMove);
+    this.renderer.domElement.addEventListener('pointerup', this.onCanvasPointerUp);
+    this.renderer.domElement.addEventListener('pointercancel', this.onCanvasPointerUp);
+    this.renderer.domElement.addEventListener('contextmenu', this.onCanvasContextMenu);
   }
+
+  private onCanvasContextMenu = (e: MouseEvent) => {
+    if (this.phase === 'playing') e.preventDefault();
+  };
+
+  private onCanvasPointerDown = (e: PointerEvent) => {
+    if (this.phase !== 'playing' || e.target !== this.renderer.domElement) return;
+    // Touch drag on open viewport OR right/middle mouse drag orbits the camera cleanly without interfering with HUD
+    const wantsOrbit = e.pointerType === 'touch' || e.button === 2 || e.button === 1;
+    if (!wantsOrbit || this.orbitPointerId !== null) return;
+    this.orbitPointerId = e.pointerId;
+    this.orbitLastX = e.clientX;
+    this.orbitLastY = e.clientY;
+    try {
+      this.renderer.domElement.setPointerCapture(e.pointerId);
+    } catch {
+      // Ignore synthetic pointer capture rejection
+    }
+  };
+
+  private onCanvasPointerMove = (e: PointerEvent) => {
+    if (this.orbitPointerId !== e.pointerId) return;
+    const dx = e.clientX - this.orbitLastX;
+    const dy = e.clientY - this.orbitLastY;
+    this.orbitLastX = e.clientX;
+    this.orbitLastY = e.clientY;
+    const camSens = this.settings.cameraSensitivity ?? 1.0;
+    this.orbitDeltaYaw -= dx * 0.0052 * camSens;
+    this.orbitDeltaPitch -= dy * 0.0044 * camSens;
+  };
+
+  private onCanvasPointerUp = (e: PointerEvent) => {
+    if (this.orbitPointerId !== e.pointerId) return;
+    this.orbitPointerId = null;
+  };
 
   private onKeyDown = (e: KeyboardEvent) => {
     const target = e.target as HTMLElement | null;
@@ -855,6 +1442,12 @@ export class AstrionEngine {
         this.settings.autoLevel = !this.settings.autoLevel;
         this.pushEvent(`Auto-Level Assist ${this.settings.autoLevel ? 'Enabled' : 'Disabled'}`, 'info');
         this.emitHud();
+      }
+      if (code === 'KeyV' && !e.repeat) {
+        this.toggleFlightMode();
+      }
+      if (code === 'KeyX' && !e.repeat) {
+        this.triggerFieldRepair();
       }
     }
     this.keys.add(code);
@@ -877,7 +1470,7 @@ export class AstrionEngine {
       const sens = 0.0052 * this.settings.mouseSensitivity;
       this.mouseSteerX = THREE.MathUtils.clamp(this.mouseSteerX + e.movementX * sens, -1, 1);
       this.mouseSteerY = THREE.MathUtils.clamp(this.mouseSteerY + e.movementY * sens, -1, 1);
-    } else if (e.buttons & 1 || e.buttons & 2) {
+    } else if (e.buttons & 1) {
       this.mouseSteerX = THREE.MathUtils.clamp(nx * 0.9 * this.settings.mouseSensitivity, -1, 1);
       this.mouseSteerY = THREE.MathUtils.clamp(ny * 0.9 * this.settings.mouseSensitivity, -1, 1);
     }
@@ -904,6 +1497,7 @@ export class AstrionEngine {
   private onWindowBlur = () => {
     this.keys.clear();
     this.mouseDown = false;
+    this.orbitPointerId = null;
     this.mouseSteerX = 0;
     this.mouseSteerY = 0;
   };
@@ -912,6 +1506,7 @@ export class AstrionEngine {
     if (document.hidden) {
       this.keys.clear();
       this.mouseDown = false;
+      this.orbitPointerId = null;
     }
   };
 
@@ -926,47 +1521,47 @@ export class AstrionEngine {
     this.camera.aspect = w / h;
     this.camera.updateProjectionMatrix();
     this.renderer.setSize(w, h, false);
-    if (this.composer) {
-      this.composer.setSize(w, h);
-    }
     if (this.bloomPass) {
       this.bloomPass.setSize(w, h);
+    }
+    if (this.composer) {
+      this.composer.setSize(w, h);
+      this.composer.render();
+    } else {
+      this.renderer.render(this.scene, this.camera);
     }
   }
 
   private sampleFlightInput(): FlightInput {
     const joySens = this.settings.joystickSensitivity ?? 1.0;
 
-    // 1. Longitudinal thrust (Forward / Backward)
+    // 1. Longitudinal thrust (Forward / Backward) — controlled by keyboard W/S + independent Throttle slider
     let throttle = 0;
     if (this.keys.has('KeyW')) throttle += 1;
     if (this.keys.has('KeyS')) throttle -= 1;
-    if (Math.abs(this.touchInput.moveY) > 0.04) throttle += this.touchInput.moveY;
 
     // 2. Lateral 6DOF strafing (Left / Right) — decoupled from yaw for true space maneuvering
     let strafeX = 0;
     if (this.keys.has('KeyD')) strafeX += 1;
     if (this.keys.has('KeyA')) strafeX -= 1;
-    if (Math.abs(this.touchInput.moveX) > 0.04) strafeX += this.touchInput.moveX;
 
     // 3. Vertical 6DOF RCS thrusters (Ascend / Descend)
     let strafeY = 0;
     if (this.keys.has('KeyR')) strafeY += 1;
     if (this.keys.has('KeyF')) strafeY -= 1;
-    if (Math.abs(this.touchInput.strafeY) > 0.04) strafeY += this.touchInput.strafeY;
 
-    // 4. Yaw rotation (Left / Right)
+    // 4. Yaw rotation (Left / Right) — Left joystick horizontal axis + Arrows + Mouse
     let yaw = 0;
     if (this.keys.has('ArrowLeft')) yaw += 1;
     if (this.keys.has('ArrowRight')) yaw -= 1;
-    if (Math.abs(this.touchInput.lookX) > 0.04) yaw -= this.touchInput.lookX * joySens;
+    if (Math.abs(this.touchInput.lookX) > 0.03) yaw -= this.touchInput.lookX * joySens;
     yaw -= this.mouseSteerX;
 
-    // 5. Pitch rotation (Up / Down)
+    // 5. Pitch rotation (Up / Down) — Left joystick vertical axis + Arrows + Mouse
     let pitch = 0;
     if (this.keys.has('ArrowUp') || this.keys.has('KeyI')) pitch += 1;
     if (this.keys.has('ArrowDown') || this.keys.has('KeyK')) pitch -= 1;
-    if (Math.abs(this.touchInput.lookY) > 0.04) pitch -= this.touchInput.lookY * joySens;
+    if (Math.abs(this.touchInput.lookY) > 0.03) pitch -= this.touchInput.lookY * joySens;
     pitch -= this.mouseSteerY;
     if (this.settings.invertPitch) pitch = -pitch;
 
@@ -976,8 +1571,15 @@ export class AstrionEngine {
     if (this.keys.has('KeyE')) roll -= 1;
     if (Math.abs(this.touchInput.roll) > 0.04) roll += this.touchInput.roll;
 
-    const boost = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchInput.boost;
+    let boost = this.keys.has('ShiftLeft') || this.keys.has('ShiftRight') || this.touchInput.boost;
     const brake = this.keys.has('ControlLeft') || this.keys.has('KeyC') || this.touchInput.brake;
+
+    if (this.testTurnOverride) {
+      yaw = this.testTurnOverride.yaw;
+      pitch = this.testTurnOverride.pitch;
+      boost = this.testTurnOverride.boost;
+      if (boost) throttle = 1;
+    }
 
     return {
       throttle: THREE.MathUtils.clamp(throttle, -1, 1),
@@ -990,8 +1592,111 @@ export class AstrionEngine {
       boost,
       brake,
       autoLevel: this.settings.autoLevel,
-      inertia: this.settings.flightInertia ?? 0.56,
+      flightMode: this.settings.flightMode ?? 'assisted',
+      shipId: this.shipId,
+      inertiaFactor: this.settings.flightInertia ?? 0.56,
+      damageModifiers: computeDamageFlightModifiers(this.shipDamage),
     };
+  }
+
+  private applyCrashImpact(crash: NonNullable<FlightState['crashEvent']>) {
+    if (this.crashDamageCooldown > 0) return;
+    this.crashDamageCooldown = 0.24;
+    this.lastDamagedTime = this.elapsedTime;
+
+    const spec = SHIP_SPECS[this.shipId];
+    const normalSpeed = crash.normalSpeed ?? crash.impactSpeed;
+    const tangentialSpeed = crash.tangentialSpeed ?? 0;
+    const surfaceKind =
+      this.flight.overLava && crash.kind === 'terrain'
+        ? 'lava'
+        : crash.kind;
+
+    const dmgResult = applyCollisionModularDamage({
+      state: this.shipDamage,
+      normalSpeed,
+      tangentialSpeed,
+      surfaceKind,
+      impactPoint: crash.point,
+      surfaceNormal: crash.normal,
+      shipPosition: this.flight.position,
+      shipVelocity: this.flight.velocity,
+      shipQuat: this.flight.quaternion,
+      currentShield: this.shield,
+      currentHull: this.hull,
+      maxHull: spec.stats.maxHull,
+    });
+
+    if (dmgResult.severityLabel === 'TOUCHDOWN') {
+      return;
+    }
+
+    this.shipDamage = dmgResult.nextState;
+    this.shield = Math.max(0, this.shield - dmgResult.shieldDamage);
+    // In Open World, keep minimum 1 hull point on collision so the ship becomes physically DISABLED
+    // rather than auto-respawning; in Arena modes allow hull to hit 0 for match elimination.
+    const minHull = this.mode === 'open-world' ? 1 : 0;
+    this.hull = Math.max(minHull, this.hull - dmgResult.hullDamage);
+
+    this.effects.spawnCrashDebris(
+      crash.point.x,
+      crash.point.y,
+      crash.point.z,
+      crash.normal.x,
+      crash.normal.y,
+      crash.normal.z,
+      crash.kind === 'ocean'
+    );
+
+    // Spawn physical detached 3D hull/wing/nozzle structural debris inheriting ship velocity & spin!
+    const liv = LIVERY_SPECS[this.liveryId];
+    for (const piece of dmgResult.detachedDebris) {
+      const hex =
+        piece.colorHint === 'accent'
+          ? liv?.emissiveCore || '#38e8ff'
+          : piece.colorHint === 'dark'
+          ? liv?.hullSecondary || '#1e293b'
+          : liv?.hullPrimary || '#cbd5e1';
+      this.effects.spawnDetachedHullPiece(
+        piece.position.x,
+        piece.position.y,
+        piece.position.z,
+        piece.velocity.x,
+        piece.velocity.y,
+        piece.velocity.z,
+        piece.angularVelocity.x,
+        piece.angularVelocity.y,
+        piece.angularVelocity.z,
+        piece.scale,
+        hex
+      );
+    }
+
+    this.cameraShakeTrauma = Math.min(
+      1,
+      this.cameraShakeTrauma + (dmgResult.isGlancing ? 0.45 : 0.72) + Math.min(0.28, crash.impactSpeed / 220)
+    );
+    this.hitImpactPulse = 1.0;
+    this.sound.playExplosion();
+
+    const zoneTag = dmgResult.impactZone.toUpperCase();
+    const totalDeducted = dmgResult.shieldDamage + dmgResult.hullDamage;
+    if (this.shipDamage.disabled) {
+      this.pushEvent(
+        `SYSTEMS DISABLED · ${zoneTag} IMPACT (${Math.round(crash.impactSpeed)} M/S) · PRESS [X] REPAIR`,
+        'warning'
+      );
+      if (this.mode !== 'open-world' && this.hull <= 0) {
+        this.handlePlayerDefeat(`Destroyed in ${crash.label} Impact`);
+      }
+    } else {
+      this.pushEvent(
+        `${dmgResult.severityLabel} · ${zoneTag} (${Math.round(crash.impactSpeed)} M/S · -${totalDeducted})`,
+        'warning'
+      );
+    }
+
+    this.emitHud();
   }
 
   private firePlayerWeapon() {
@@ -999,50 +1704,66 @@ export class AstrionEngine {
     const anchors = this.playerModel.weaponAnchors;
     if (anchors.length === 0) return;
 
-    const idx = this.weaponBarrelToggle % anchors.length;
-    this.weaponBarrelToggle++;
-    const localAnchor = anchors[idx];
-
-    this.playerModel.root.updateMatrixWorld();
-    _v1.copy(localAnchor).applyMatrix4(this.playerModel.root.matrixWorld);
+    this.playerModel.root.updateMatrixWorld(true);
     _v2.copy(_forwardLocal).applyQuaternion(this.playerModel.root.quaternion).normalize();
 
     // Subtle target auto-lead assist when aiming close to a drone or remote pilot
     const lock = this.findReticleTarget();
-    if (lock && lock.dist < 950) {
-      _v3.copy(lock.worldPos).sub(_v1).normalize();
-      if (_v3.dot(_v2) > 0.965) {
-        _v2.lerp(_v3, 0.55).normalize();
+    const boltColor = LIVERY_SPECS[this.liveryId]?.emissiveCore || '#38e8ff';
+    const boltSpeed = 980;
+
+    // Fire twin synchronized barrels for crisp, visceral AAA laser volleys without ship pushback
+    const barrelCount = Math.min(2, anchors.length);
+    for (let b = 0; b < barrelCount; b++) {
+      const idx = (this.weaponBarrelToggle + b) % anchors.length;
+      const localAnchor = anchors[idx];
+      _v1.copy(localAnchor).applyMatrix4(this.playerModel.visualRoot.matrixWorld);
+
+      const aimDir = _v4.copy(_v2);
+      if (lock && lock.dist < 1350) {
+        _v3.copy(lock.worldPos).sub(_v1).normalize();
+        if (_v3.dot(aimDir) > 0.95) {
+          aimDir.lerp(_v3, 0.62).normalize();
+        }
+      }
+
+      // True Galilean momentum inheritance: bolts inherit ship velocity so forward volleys stay crisp at any speed
+      this.effects.spawnProjectile(
+        this.network.playerId || 'local',
+        true,
+        Math.round(spec.stats.weaponDamage * (barrelCount === 2 ? 0.65 : 1)),
+        _v1.x + aimDir.x * 2.2,
+        _v1.y + aimDir.y * 2.2,
+        _v1.z + aimDir.z * 2.2,
+        aimDir.x,
+        aimDir.y,
+        aimDir.z,
+        boltSpeed,
+        boltColor,
+        this.flight.velocity.x,
+        this.flight.velocity.y,
+        this.flight.velocity.z
+      );
+      this.effects.spawnMuzzleFlash(_v1.x, _v1.y, _v1.z, aimDir.x, aimDir.y, aimDir.z, boltColor);
+
+      if (b === 0) {
+        this.network.send({
+          type: 'fire',
+          ox: _v1.x,
+          oy: _v1.y,
+          oz: _v1.z,
+          dx: aimDir.x,
+          dy: aimDir.y,
+          dz: aimDir.z,
+        });
       }
     }
+    this.weaponBarrelToggle = (this.weaponBarrelToggle + 1) % anchors.length;
 
-    const boltColor = LIVERY_SPECS[this.liveryId]?.emissiveCore || '#38d9ff';
-    this.effects.spawnProjectile(
-      this.network.playerId || 'local',
-      true,
-      spec.stats.weaponDamage,
-      _v1.x,
-      _v1.y,
-      _v1.z,
-      _v2.x,
-      _v2.y,
-      _v2.z,
-      920 + this.flight.speed * 0.5,
-      boltColor
-    );
-
+    // Crisp muzzle flash ONLY — ZERO backward ship pushback!
+    this.weaponMuzzleFlash = 1.0;
     this.sound.playLaser(this.shipId === 'titan');
-    this.cameraShakeTrauma = Math.min(0.35, this.cameraShakeTrauma + 0.08);
-
-    this.network.send({
-      type: 'fire',
-      ox: _v1.x,
-      oy: _v1.y,
-      oz: _v1.z,
-      dx: _v2.x,
-      dy: _v2.y,
-      dz: _v2.z,
-    });
+    this.cameraShakeTrauma = Math.min(0.14, this.cameraShakeTrauma + 0.022);
   }
 
   private findReticleTarget(): { id: string; label: string; dist: number; hullPct: number; worldPos: THREE.Vector3 } | null {
@@ -1134,9 +1855,9 @@ export class AstrionEngine {
         d.model.materials.hullPrimary.emissive.setHex(d.hitFlashTimer > 0 ? 0x664422 : 0x000000);
       }
 
-      // 3 Distinct Archetype AI Policies
+      // 3 Distinct Archetype AI Policies (aggressive close-mid dogfighting so shields & hull are truly tested!)
       const distToPlayer = d.position.distanceTo(playerPos);
-      const engaged = this.phase === 'playing' && (this.mode !== 'open-world' || distToPlayer < 900);
+      const engaged = this.phase === 'playing' && (this.mode !== 'open-world' || distToPlayer < 1250);
 
       if (!engaged) {
         // Patrol figure-eight around home sector
@@ -1167,55 +1888,149 @@ export class AstrionEngine {
       _v2.copy(_v1).sub(d.position);
       const desiredDist = _v2.length();
       if (desiredDist > 1) _v2.divideScalar(desiredDist);
-      const cruiseSpeed = d.archetype === 'gunboat' ? 95 : d.archetype === 'flanker' ? 155 : 135;
+      const cruiseSpeed = d.archetype === 'gunboat' ? 115 : d.archetype === 'flanker' ? 175 : 155;
 
-      const damp = 1 - Math.exp(-2.8 * dt);
+      const damp = 1 - Math.exp(-3.0 * dt);
       d.velocity.lerp(_v2.multiplyScalar(cruiseSpeed), damp);
       d.position.addScaledVector(d.velocity, dt);
+
+      // Keep combat drones above planetary terrain so they never clip through solid worlds
+      for (const p of this.planetarySystem.planets) {
+        if (p.isGasOrIceGiant) continue;
+        const dxp = d.position.x - p.position[0];
+        const dyp = d.position.y - p.position[1];
+        const dzp = d.position.z - p.position[2];
+        const distP = Math.hypot(dxp, dyp, dzp);
+        const maxTerrainR = p.radius + p.terrainHeight + 40;
+        if (distP > 1 && distP < maxTerrainR) {
+          const nx = dxp / distP;
+          const ny = dyp / distP;
+          const nz = dzp / distP;
+          const surfR = samplePlanetElevationOnly(nx, ny, nz, p.radius, p.terrainHeight, p.biome, p.seed, p.hasOcean);
+          const minClearR = surfR + 18;
+          if (distP < minClearR) {
+            d.position.set(
+              p.position[0] + nx * minClearR,
+              p.position[1] + ny * minClearR,
+              p.position[2] + nz * minClearR
+            );
+            const vn = d.velocity.x * nx + d.velocity.y * ny + d.velocity.z * nz;
+            if (vn < 0) {
+              d.velocity.x -= nx * vn * 1.4;
+              d.velocity.y -= ny * vn * 1.4;
+              d.velocity.z -= nz * vn * 1.4;
+            }
+          }
+        }
+      }
+
+      // Newton's 3rd Law: real momentum-conserving 3D rigid-body collision between player ship & combat drone
+      // Broadphase distance check avoids per-drone heap allocations when separated by > 20m
+      if (this.phase === 'playing' && distToPlayer < 22) {
+        const playerRadius = this.shipId === 'titan' ? 6.4 : 5.2;
+        const droneRadius = d.archetype === 'gunboat' ? 6.4 : 5.2;
+        const playerMass = SHIP_SPECS[this.shipId].stats.mass;
+        const droneMass = SHIP_SPECS[d.shipId].stats.mass;
+        const resolved = resolveElasticShipCollision(
+          this.flight.position,
+          this.flight.velocity,
+          playerMass,
+          playerRadius,
+          d.position,
+          d.velocity,
+          droneMass,
+          droneRadius,
+          0.52
+        );
+
+        if (resolved.collided) {
+          this.flight.position = resolved.p1;
+          this.flight.velocity = resolved.v1;
+          this.flight.speed = Math.hypot(resolved.v1.x, resolved.v1.y, resolved.v1.z);
+          d.position.set(resolved.p2.x, resolved.p2.y, resolved.p2.z);
+          d.velocity.set(resolved.v2.x, resolved.v2.y, resolved.v2.z);
+          this.rapierWorld?.teleport(
+            this.flight.position,
+            this.flight.velocity,
+            this.flight.quaternion,
+            this.flight.angularVelocity
+          );
+
+          if (resolved.impactSpeed > 18 && this.crashDamageCooldown <= 0) {
+            const impactDmg = Math.min(48, Math.round((resolved.impactSpeed - 14) * 0.42));
+            if (impactDmg > 0) {
+              d.hull = Math.max(1, d.hull - Math.round(impactDmg * (playerMass / droneMass)));
+              d.hitFlashTimer = 0.14;
+              this.applyCrashImpact({
+                kind: 'station',
+                impactSpeed: resolved.impactSpeed,
+                damage: impactDmg,
+                lethal: false,
+                point: {
+                  x: (this.flight.position.x + d.position.x) * 0.5,
+                  y: (this.flight.position.y + d.position.y) * 0.5,
+                  z: (this.flight.position.z + d.position.z) * 0.5,
+                },
+                normal: resolved.normal,
+                label: d.label,
+              });
+            }
+          }
+        }
+      }
 
       // Smoothly orient nose along velocity or toward player during attack telegraph
       _v3.copy(d.telegraphTimer > 0 ? playerPos : _v1.copy(d.position).add(d.velocity));
       _m1.lookAt(d.position, _v3, _upLocal);
       _q1.setFromRotationMatrix(_m1);
-      d.quaternion.slerp(_q1, 1 - Math.exp(-4.5 * dt));
+      d.quaternion.slerp(_q1, 1 - Math.exp(-5.0 * dt));
 
       d.model.root.position.copy(d.position);
       d.model.root.quaternion.copy(d.quaternion);
-      d.model.updateAnimation(this.elapsedTime, 0.85, false, 0, 0);
+      if (distToPlayer < 1600) {
+        d.model.updateAnimation(this.elapsedTime, 0.85, false, 0, 0);
+      }
 
-      // Fair attack token pool (max 2 drones firing concurrently) + 0.45s windup telegraph
-      if (engaged && distToPlayer < 620 && this.elapsedTime > 4.0) {
+      // Fair attack token pool (max 2 drones firing concurrently) + predictive velocity-leading aim!
+      if (engaged && distToPlayer < 820 && this.elapsedTime > 2.4) {
         d.fireCooldown -= dt;
         if (d.telegraphTimer > 0) {
           d.telegraphTimer -= dt;
           d.model.materials.emissiveAccent.emissiveIntensity = 5.5;
           if (d.telegraphTimer <= 0) {
             d.model.materials.emissiveAccent.emissiveIntensity = 1.9;
-            // Fire projectile toward player with fair dodgeable spread
-            _v2.copy(playerPos).sub(d.position).normalize();
-            _v2.x += (Math.random() - 0.5) * 0.06;
-            _v2.y += (Math.random() - 0.5) * 0.06;
-            _v2.z += (Math.random() - 0.5) * 0.06;
+            // Predictive velocity-leading interception aim so combat genuinely threatens player shields & hull
+            const enemyBoltSpeed = 880;
+            const leadTime = Math.min(1.1, distToPlayer / enemyBoltSpeed);
+            _v1.set(
+              playerPos.x + this.flight.velocity.x * leadTime,
+              playerPos.y + this.flight.velocity.y * leadTime,
+              playerPos.z + this.flight.velocity.z * leadTime
+            );
+            _v2.copy(_v1).sub(d.position).normalize();
+            _v2.x += (Math.random() - 0.5) * 0.024;
+            _v2.y += (Math.random() - 0.5) * 0.024;
+            _v2.z += (Math.random() - 0.5) * 0.024;
             _v2.normalize();
-            const dmg = d.archetype === 'gunboat' ? 14 : 9;
+            const dmg = d.archetype === 'gunboat' ? 18 : 12;
             this.effects.spawnProjectile(
               d.id,
               false,
               dmg,
-              d.position.x + _v2.x * 6,
-              d.position.y + _v2.y * 6,
-              d.position.z + _v2.z * 6,
+              d.position.x + _v2.x * 7,
+              d.position.y + _v2.y * 7,
+              d.position.z + _v2.z * 7,
               _v2.x,
               _v2.y,
               _v2.z,
-              580,
-              '#ff5a36'
+              enemyBoltSpeed,
+              '#ff4a2e'
             );
-            d.fireCooldown = d.archetype === 'gunboat' ? 2.6 : 3.2;
+            d.fireCooldown = d.archetype === 'gunboat' ? 1.85 : 2.2;
           }
         } else if (d.fireCooldown <= 0 && attackers < 2) {
           attackers++;
-          d.telegraphTimer = 0.42;
+          d.telegraphTimer = 0.36;
         }
       }
     }
@@ -1239,6 +2054,7 @@ export class AstrionEngine {
             pr.active = false;
             d.hitFlashTimer = 0.07;
             let rem = pr.damage;
+            const hitShield = d.shield > 0;
             if (d.shield > 0) {
               const abs = Math.min(d.shield, rem);
               d.shield -= abs;
@@ -1246,8 +2062,13 @@ export class AstrionEngine {
             }
             if (rem > 0) d.hull = Math.max(0, d.hull - rem);
 
-            this.effects.spawnExplosion(pr.x, pr.y, pr.z, 8, '#38d9ff', '#ff9838');
-            this.sound.playHit(d.shield > 0);
+            // Distinct combat impact burst: electric cyan flare on shield vs molten sparks on hull
+            if (hitShield && rem === 0) {
+              this.effects.spawnExplosion(pr.x, pr.y, pr.z, 10, '#38e8ff', '#b8faff');
+            } else {
+              this.effects.spawnExplosion(pr.x, pr.y, pr.z, 12, '#ff7b24', '#ffe169');
+            }
+            this.sound.playHit(hitShield);
 
             if (d.hull <= 0) {
               d.koTimer = 0.45;
@@ -1316,7 +2137,7 @@ export class AstrionEngine {
 
   private checkLocationDiscoveries() {
     const pos = this.playerModel.root.position;
-    for (const p of UNIVERSE_PLANETS) {
+    for (const p of this.planetarySystem.planets) {
       if (this.discoveredSet.has(p.id)) continue;
       const dist = pos.distanceTo(_v1.set(p.position[0], p.position[1], p.position[2]));
       if (dist < p.radius + 450) {
@@ -1368,6 +2189,67 @@ export class AstrionEngine {
 
     if (!simFrozen) {
       this.elapsedTime += dt;
+      // Record dominant planet/moon position before Keplerian orbital step for Galilean SOI frame coupling
+      let domPlanet: (typeof this.planetarySystem.planets)[number] | null = null;
+      let prevDomX = 0;
+      let prevDomY = 0;
+      let prevDomZ = 0;
+      let domCoupling = 0;
+      if (this.phase === 'playing') {
+        for (let i = 0; i < this.planetarySystem.planets.length; i++) {
+          const p = this.planetarySystem.planets[i];
+          if (p.id === this.flight.nearestPlanetId) {
+            domPlanet = p;
+            break;
+          }
+        }
+        if (domPlanet) {
+          prevDomX = domPlanet.position[0];
+          prevDomY = domPlanet.position[1];
+          prevDomZ = domPlanet.position[2];
+          const dist = Math.hypot(
+            this.flight.position.x - prevDomX,
+            this.flight.position.y - prevDomY,
+            this.flight.position.z - prevDomZ
+          );
+          const lockRadius = domPlanet.radius * 3.2;
+          const outerSoi = domPlanet.radius * 4.5;
+          if (dist <= lockRadius) {
+            domCoupling = 1.0;
+          } else if (dist < outerSoi) {
+            const u = (dist - lockRadius) / Math.max(1, outerSoi - lockRadius);
+            domCoupling = 1 - u * u * (3 - 2 * u);
+          }
+        }
+      }
+
+      // Advance real Keplerian planetary and lunar orbits around the star and parent planets
+      stepOrbitalSystem(this.planetarySystem, this.elapsedTime);
+
+      // Carry spacecraft and camera smoothly inside the dominant planet/moon's co-moving reference frame
+      // so approaching, hovering, or landing on a moving planet/moon never causes artificial sideways drift!
+      if (domPlanet && domCoupling > 1e-4) {
+        const dpx = (domPlanet.position[0] - prevDomX) * domCoupling;
+        const dpy = (domPlanet.position[1] - prevDomY) * domCoupling;
+        const dpz = (domPlanet.position[2] - prevDomZ) * domCoupling;
+        this.flight.position.x += dpx;
+        this.flight.position.y += dpy;
+        this.flight.position.z += dpz;
+        this.camPos.x += dpx;
+        this.camPos.y += dpy;
+        this.camPos.z += dpz;
+        this.camLook.x += dpx;
+        this.camLook.y += dpy;
+        this.camLook.z += dpz;
+        if (this.rapierWorld) {
+          this.rapierWorld.teleport(
+            this.flight.position,
+            this.flight.velocity,
+            this.flight.quaternion,
+            this.flight.angularVelocity
+          );
+        }
+      }
     }
 
     // Decay pointer-lock steering smoothly back to center
@@ -1397,16 +2279,100 @@ export class AstrionEngine {
       this.camera.fov = THREE.MathUtils.damp(this.camera.fov, 50, 4, dt);
       this.camera.updateProjectionMatrix();
     } else if (this.phase === 'playing' && simDt > 0) {
-      const input = this.sampleFlightInput();
-      this.flight = stepFlightPhysics(
-        this.flight,
-        input,
-        spec.stats,
-        UNIVERSE_PLANETS,
-        simDt
-      );
+      if (this.testTurnOverride) {
+        this.testTurnOverride.timer -= simDt;
+        if (this.testTurnOverride.timer <= 0) this.testTurnOverride = null;
+      }
 
-      // Apply ship transform
+      if (this.shipDamage.fieldRepairCooldownSec > 0) {
+        this.shipDamage = {
+          ...this.shipDamage,
+          fieldRepairCooldownSec: Math.max(0, this.shipDamage.fieldRepairCooldownSec - simDt),
+        };
+      }
+
+      const input = this.sampleFlightInput();
+      this.crashDamageCooldown = Math.max(0, this.crashDamageCooldown - simDt);
+      this.repairBannerCooldown = Math.max(0, this.repairBannerCooldown - simDt);
+      this.lavaWarningCooldown = Math.max(0, this.lavaWarningCooldown - simDt);
+
+      // Frame-synchronized deterministic Newtonian sub-stepping (eliminates 1x/2x accumulator quantum jitter!)
+      const subSteps = Math.min(3, Math.max(1, Math.ceil(simDt / (1 / 60))));
+      const subDt = simDt / subSteps;
+      let crashToApply: FlightState['crashEvent'] = null;
+      for (let stepIdx = 0; stepIdx < subSteps; stepIdx++) {
+        this.flight = stepFlightPhysics(
+          this.flight,
+          input,
+          spec.stats,
+          this.planetarySystem.planets,
+          subDt,
+          this.rapierWorld,
+          this.elapsedTime
+        );
+        if (this.flight.crashEvent && this.flight.crashEvent.damage > 0) {
+          crashToApply = this.flight.crashEvent;
+        }
+      }
+
+      // Sync cruise throttle slider bleed-down when Brake is held
+      if (input.brake) {
+        this.touchInput.throttleSlider = this.flight.cruiseThrottleSlider;
+      }
+
+      // Process real Rapier3D / planetary terrain / ocean / asteroid / station crash impacts!
+      if (crashToApply) {
+        this.applyCrashImpact(crashToApply);
+      }
+
+      // Active volcanic lava thermal radiation damage when skimming over molten magma fissures
+      const lavaHazard = this.flight.lavaThermalHazard ?? 0;
+      if (lavaHazard > 0.12) {
+        this.lastDamagedTime = this.elapsedTime;
+        const thermalRate = (8 + lavaHazard * 26) * simDt;
+        let rem = thermalRate;
+        if (this.shield > 0) {
+          const abs = Math.min(this.shield, rem);
+          this.shield -= abs;
+          rem -= abs;
+        }
+        if (rem > 0) {
+          this.hull = Math.max(1, this.hull - rem);
+        }
+        const hullPctNow = (this.hull / Math.max(1, spec.stats.maxHull)) * 100;
+        this.shipDamage = applyThermalHazardDamage(this.shipDamage, thermalRate * 0.65, hullPctNow);
+        if (this.lavaWarningCooldown <= 0) {
+          this.lavaWarningCooldown = 3.2;
+          this.pushEvent('EXTREME LAVA THERMAL HAZARD · ASCEND IMMEDIATELY', 'warning');
+        }
+      }
+
+      // Emit damaged-module smoke & electrical sparks when spacecraft suffers SEVERE, CRITICAL, or DISABLED damage
+      if (
+        this.shipDamage.overallLevel === 'SEVERE' ||
+        this.shipDamage.overallLevel === 'CRITICAL' ||
+        this.shipDamage.overallLevel === 'DISABLED'
+      ) {
+        this.damageSmokeAccum += simDt;
+        const smokeInterval = this.shipDamage.disabled ? 0.045 : 0.085;
+        if (this.damageSmokeAccum >= smokeInterval) {
+          this.damageSmokeAccum = 0;
+          _v2.set(0, 0, 1).applyQuaternion(this.playerModel.root.quaternion);
+          this.effects.spawnParticle(
+            this.flight.position.x + _v2.x * 3.2 + (Math.random() - 0.5) * 3.2,
+            this.flight.position.y + _v2.y * 3.2 + (Math.random() - 0.5) * 1.8,
+            this.flight.position.z + _v2.z * 3.2 + (Math.random() - 0.5) * 3.2,
+            _v2.x * 16 + (Math.random() - 0.5) * 12,
+            _v2.y * 16 + 4 + Math.random() * 8,
+            _v2.z * 16 + (Math.random() - 0.5) * 12,
+            0.95,
+            0.38,
+            Math.random() > 0.45 ? '#ff6422' : '#64748b'
+          );
+        }
+      }
+
+      // Apply pure 6DOF physics transform to outer root (visual banking NEVER alters flight orientation)
       this.playerModel.root.position.set(
         this.flight.position.x,
         this.flight.position.y,
@@ -1418,101 +2384,252 @@ export class AstrionEngine {
         this.flight.quaternion.z,
         this.flight.quaternion.w
       );
-      const speedRatio = THREE.MathUtils.clamp(this.flight.speed / Math.max(1, spec.stats.maxSpeed), 0, 1.35);
-      const visualThrust = Math.max(
-        0.32,
-        Math.abs(input.throttle),
-        this.touchInput.throttleSlider,
-        speedRatio * 0.9
+
+      // Update live 3D predicted orbital trajectory curve & PE/AP spatial markers
+      this.updateOrbitalTrajectoryVisual(simDt);
+
+      const speedRatio = THREE.MathUtils.clamp(this.flight.speed / Math.max(1, spec.stats.maxSpeed), 0, 1.45);
+      const yawRateNorm = THREE.MathUtils.clamp(
+        this.flight.angularVelocity.y / Math.max(0.5, spec.stats.turnRate * 0.9),
+        -1,
+        1
       );
+
+      // Step decoupled Dynamic Visual Banking (5°–90° calibrated tiers, smooth neutral recovery)
+      this.bankingState = stepDynamicBanking(
+        this.bankingState,
+        {
+          yawInput: input.yaw,
+          yawRateNorm,
+          strafeX: input.strafeX,
+          speedRatio,
+          isBoosting: this.flight.isBoosting,
+          manualRollActive: Math.abs(input.roll) > 0.15,
+        },
+        simDt
+      );
+      this.weaponMuzzleFlash = Math.max(0, this.weaponMuzzleFlash - simDt * 15.0);
+
+      // Physical de Laval spooled thruster output (drops to 0 when Brake is held or throttle is 0!)
+      const visualThrust = input.brake ? 0 : this.flight.thrusterOutput;
       this.playerModel.updateAnimation(
         this.elapsedTime,
         visualThrust,
         this.flight.isBoosting,
-        input.roll - input.strafeX * 0.45,
-        input.pitch
+        input.roll - input.strafeX * 0.4,
+        input.pitch,
+        this.bankingState.angleRad,
+        this.weaponMuzzleFlash,
+        this.flight.reentryHeat,
+        {
+          mainSpool: this.flight.thrusterOutput,
+          retroSpool: this.flight.retroThrusterOutput,
+          plumeExpansionRatio: this.flight.plumeExpansionRatio,
+          machDiamondIntensity: this.flight.machDiamondIntensity,
+          aoaRad: this.flight.aoaRad,
+          sideslipRad: this.flight.sideslipRad,
+          structuralHeat: this.flight.structuralHeat,
+          brakeHeld: input.brake,
+        }
       );
 
       // Update dynamic Web Audio thruster drone
       this.sound.updateEngine(
-        this.flight.speed / spec.stats.maxSpeed,
+        input.brake ? 0 : Math.max(this.flight.thrusterOutput * 0.85, this.flight.speed / spec.stats.maxSpeed),
         this.flight.isBoosting,
-        true
+        !input.brake
       );
 
-      // Engine exhaust plasma particles
+      // Engine exhaust plasma particles + atmospheric re-entry plasma embers
       this.particleAccum += simDt;
-      const emitInterval = this.flight.isBoosting ? 0.016 : 0.04;
-      if (this.particleAccum >= emitInterval && (this.flight.speed > 14 || visualThrust > 0.35)) {
+      const emitInterval = this.flight.isBoosting ? 0.014 : 0.038;
+      if (this.particleAccum >= emitInterval && (visualThrust > 0.12 || this.flight.reentryHeat > 0.22)) {
         this.particleAccum = 0;
-        this.playerModel.root.updateMatrixWorld();
+        this.playerModel.root.updateMatrixWorld(true);
         const exhaustColor = LIVERY_SPECS[this.liveryId]?.emissiveCore || '#00d8ff';
-        for (const anchor of this.playerModel.engineAnchors) {
-          _v1.copy(anchor).applyMatrix4(this.playerModel.root.matrixWorld);
+        if (!input.brake && (visualThrust > 0.12 || this.flight.isBoosting)) {
+          const exhaustSpd = this.flight.isBoosting ? 64 : 24 + visualThrust * 28;
+          const particleSize = this.flight.isBoosting ? 0.92 : 0.24 + visualThrust * 0.36;
+          for (const anchor of this.playerModel.engineAnchors) {
+            _v1.copy(anchor).applyMatrix4(this.playerModel.visualRoot.matrixWorld);
+            _v2.set(0, 0, 1).applyQuaternion(this.playerModel.root.quaternion);
+            this.effects.spawnParticle(
+              _v1.x,
+              _v1.y,
+              _v1.z,
+              _v2.x * exhaustSpd + (Math.random() - 0.5) * 3.5,
+              _v2.y * exhaustSpd + (Math.random() - 0.5) * 3.5,
+              _v2.z * exhaustSpd + (Math.random() - 0.5) * 3.5,
+              particleSize,
+              this.flight.isBoosting ? 0.36 : 0.20,
+              exhaustColor
+            );
+          }
+        }
+        // Incandescent plasma embers shedding off leading edges & bow-shock during hot atmospheric re-entry
+        if (this.flight.reentryHeat > 0.22) {
           _v2.set(0, 0, 1).applyQuaternion(this.playerModel.root.quaternion);
           this.effects.spawnParticle(
-            _v1.x,
-            _v1.y,
-            _v1.z,
-            _v2.x * (this.flight.isBoosting ? 48 : 30) + (Math.random() - 0.5) * 4,
-            _v2.y * (this.flight.isBoosting ? 48 : 30) + (Math.random() - 0.5) * 4,
-            _v2.z * (this.flight.isBoosting ? 48 : 30) + (Math.random() - 0.5) * 4,
-            this.flight.isBoosting ? 0.78 : 0.42,
-            this.flight.isBoosting ? 0.34 : 0.22,
-            exhaustColor
+            this.flight.position.x - _v2.x * 4.5 + (Math.random() - 0.5) * 4.5,
+            this.flight.position.y - _v2.y * 4.5 + (Math.random() - 0.5) * 2.2,
+            this.flight.position.z - _v2.z * 4.5 + (Math.random() - 0.5) * 4.5,
+            _v2.x * 58 + (Math.random() - 0.5) * 18,
+            _v2.y * 58 + (Math.random() - 0.5) * 18,
+            _v2.z * 58 + (Math.random() - 0.5) * 18,
+            0.85 + this.flight.reentryHeat * 1.15,
+            0.22 + Math.random() * 0.16,
+            Math.random() > 0.38 ? '#ff7c2a' : '#fff0b8'
           );
         }
       }
 
-      // Bleed sustained cruise throttle down when airbrake is held so releasing Brake stays calm
-      if (input.brake && this.touchInput.throttleSlider > 0) {
-        this.touchInput.throttleSlider = Math.max(0, this.touchInput.throttleSlider - simDt * 1.2);
+      // Safe low-speed planetary touchdown / ground-skim surface dust kickup
+      this.touchdownDustAccum += simDt;
+      if (this.flight.surfaceTouchdown && this.flight.speed > 4 && this.touchdownDustAccum >= 0.08) {
+        this.touchdownDustAccum = 0;
+        const p = this.planetManager.getPlanetById(this.flight.nearestPlanetId);
+        if (p) {
+          _v1.set(
+            this.flight.position.x - p.position[0],
+            this.flight.position.y - p.position[1],
+            this.flight.position.z - p.position[2]
+          ).normalize();
+          const dustCol =
+            p.biome === 'ice'
+              ? '#c8f0ff'
+              : p.biome === 'volcanic'
+              ? '#ff7d3a'
+              : p.biome === 'desert'
+              ? '#e6b172'
+              : p.biome === 'earth-like'
+              ? '#d4e9f5'
+              : '#9ea6b5';
+          this.effects.spawnTouchdownDust(
+            this.flight.position.x - _v1.x * 3.5,
+            this.flight.position.y - _v1.y * 3.5,
+            this.flight.position.z - _v1.z * 3.5,
+            _v1.x,
+            _v1.y,
+            _v1.z,
+            dustCol
+          );
+        }
       }
 
-      // Weapons fire & heat dissipation (handles both held fire and quick single-tap queue)
+      // Smooth uninterrupted continuous rapid-fire with clean overheat hysteresis (zero stutter!)
       this.weaponCooldown = Math.max(0, this.weaponCooldown - simDt);
-      this.weaponHeat = Math.max(0, this.weaponHeat - 28 * simDt);
+      const coolRate = this.weaponOverheated ? 42 : 28;
+      this.weaponHeat = Math.max(0, this.weaponHeat - coolRate * simDt);
+      if (this.weaponOverheated && this.weaponHeat <= 62) {
+        this.weaponOverheated = false;
+      }
+
       const wantsFire =
         this.keys.has('Space') ||
         this.mouseDown ||
         this.touchInput.fire ||
-        this.touchInput.fireQueued;
-      if (wantsFire && this.weaponCooldown <= 0 && this.weaponHeat < 95) {
+        this.touchInput.fireQueued ||
+        this.testFireActive;
+      if (wantsFire && this.weaponCooldown <= 0 && !this.weaponOverheated) {
         this.touchInput.fireQueued = false;
         this.weaponCooldown = 1 / spec.stats.fireRate;
-        this.weaponHeat = Math.min(100, this.weaponHeat + 11);
+        this.weaponHeat = Math.min(100, this.weaponHeat + 3.4);
+        if (this.weaponHeat >= 99.5) {
+          this.weaponOverheated = true;
+          this.pushEvent('CANNONS OVERHEATED · VENTING', 'warning');
+        }
         this.firePlayerWeapon();
       }
 
-      // Shield regeneration when out of combat for 4s
-      if (this.elapsedTime - this.lastDamagedTime > 4.0) {
-        this.shield = Math.min(spec.stats.maxShield, this.shield + 14 * simDt);
+      // Out-of-combat shield regeneration (3.2s delay -> +20/s)
+      if (this.elapsedTime - this.lastDamagedTime > 3.2) {
+        this.shield = Math.min(spec.stats.maxShield, this.shield + 20 * simDt);
       }
 
-      // Dynamic 6DOF third-person chase camera with velocity pull-back, strafe/turn lead & smooth boost FOV
-      const shipPos = this.playerModel.root.position;
-      const shipQuat = this.playerModel.root.quaternion;
-      const speedT = THREE.MathUtils.clamp(this.flight.speed / spec.stats.boostSpeed, 0, 1);
-      const boostBack = (this.flight.isBoosting ? 4.8 : 0) + speedT * 2.2;
-      const closeLift = this.flight.surfaceAltitude < 140 ? 1.8 : 0;
-      const latOffset = input.yaw * -1.85 + input.strafeX * -1.45;
-      const vertOffset = 4.35 + closeLift - input.pitch * 1.15 - input.strafeY * 0.85;
-      const desiredOffset = _v1
-        .set(latOffset, vertOffset, 14.8 + boostBack)
-        .applyQuaternion(shipQuat);
-      const desiredCamPos = _v2.copy(shipPos).add(desiredOffset);
+      // Orbital Station Repair Field: flying near Astrion Citadel or Helios Relay restores hull, shields & damaged modules
+      const needsStationRepair =
+        this.hull < spec.stats.maxHull - 0.5 ||
+        this.shield < spec.stats.maxShield - 0.5 ||
+        this.shipDamage.overallLevel !== 'NOMINAL';
+      if (needsStationRepair) {
+        let inRepairField = false;
+        for (const st of UNIVERSE_STATIONS) {
+          const stDist = this.playerModel.root.position.distanceTo(
+            _v1.set(st.position[0], st.position[1], st.position[2])
+          );
+          if (stDist < 280) {
+            inRepairField = true;
+            this.hull = Math.min(spec.stats.maxHull, this.hull + 18 * simDt);
+            this.shield = Math.min(spec.stats.maxShield, this.shield + 32 * simDt);
+            const hullPctNow = (this.hull / Math.max(1, spec.stats.maxHull)) * 100;
+            const rep = applyStationRepairTick(this.shipDamage, simDt, hullPctNow);
+            this.shipDamage = rep.nextState;
+            if (this.repairBannerCooldown <= 0) {
+              this.repairBannerCooldown = 5.0;
+              this.pushEvent(`ORBITAL REPAIR FIELD · ${st.name.toUpperCase()}`, 'discovery');
+            }
+            break;
+          }
+        }
+        if (!inRepairField && this.shipDamage.stationRepairActive) {
+          this.shipDamage = { ...this.shipDamage, stationRepairActive: false };
+        }
+      }
 
-      this.camPos.lerp(desiredCamPos, 1 - Math.exp(-8.2 * dt));
+      // Hybrid Dynamic Third-Person Chase Camera (360° flip-free slerp, sharp-turn lag,
+      // speed/boost pullback & FOV, combat lock bias, planet/station collision avoidance, touch orbit)
+      const reticleLock = this.findReticleTarget();
+      const consumeOrbitYaw = this.orbitDeltaYaw;
+      const consumeOrbitPitch = this.orbitDeltaPitch;
+      this.orbitDeltaYaw = 0;
+      this.orbitDeltaPitch = 0;
 
-      const lookAhead = _v3
-        .set(input.yaw * -2.8 + input.strafeX * 1.6, 1.15 + input.pitch * 2.2, -46)
-        .applyQuaternion(shipQuat)
-        .add(shipPos);
-      this.camLook.lerp(lookAhead, 1 - Math.exp(-12.0 * dt));
+      this.chaseCamState = stepHybridChaseCamera(
+        this.chaseCamState,
+        {
+          shipPos: this.flight.position,
+          shipQuat: this.flight.quaternion,
+          shipVel: this.flight.velocity,
+          speed: this.flight.speed,
+          maxSpeed: spec.stats.maxSpeed,
+          boostSpeed: spec.stats.boostSpeed,
+          isBoosting: this.flight.isBoosting,
+          yawInput: input.yaw,
+          pitchInput: input.pitch,
+          strafeX: input.strafeX,
+          strafeY: input.strafeY,
+          turnIntensity: this.bankingState.turnIntensity,
+          visualBankRad: this.bankingState.angleRad,
+          surfaceAltitude: this.flight.surfaceAltitude,
+          atmosphereFactor: this.flight.atmosphereFactor,
+          inAtmosphere: this.flight.inAtmosphere,
+          lockedTargetPos: reticleLock
+            ? { x: reticleLock.worldPos.x, y: reticleLock.worldPos.y, z: reticleLock.worldPos.z }
+            : null,
+          manualOrbitActive: this.orbitPointerId !== null,
+          orbitDeltaYaw: consumeOrbitYaw,
+          orbitDeltaPitch: consumeOrbitPitch,
+          isCompactViewport: (this.container.clientWidth || window.innerWidth) < 920,
+          planets: this.planetarySystem.planets,
+          obstacleSpheres: this.cameraObstacles,
+        },
+        simDt
+      );
 
-      // Decaying trauma shake + progressive hull-damage instability shake + boost rumble
-      this.cameraShakeTrauma = Math.max(0, this.cameraShakeTrauma - 2.4 * dt);
-      this.hitImpactPulse = Math.max(0, this.hitImpactPulse - 2.8 * dt);
+      this.camPos.set(
+        this.chaseCamState.position.x,
+        this.chaseCamState.position.y,
+        this.chaseCamState.position.z
+      );
+      this.camLook.set(
+        this.chaseCamState.lookAt.x,
+        this.chaseCamState.lookAt.y,
+        this.chaseCamState.lookAt.z
+      );
+
+      // Decaying trauma shake + progressive hull-damage instability shake (transverse harmonic wave, zero Z-axis distance jitter!)
+      this.cameraShakeTrauma = Math.max(0, this.cameraShakeTrauma - 2.4 * simDt);
+      this.hitImpactPulse = Math.max(0, this.hitImpactPulse - 2.8 * simDt);
       const hullPct = (this.hull / Math.max(1, spec.stats.maxHull)) * 100;
       const dmgFeedback = computeDamageFeedback(hullPct, this.hitImpactPulse);
 
@@ -1522,21 +2639,27 @@ export class AstrionEngine {
         this.chromaticPass.uniforms.uTime.value = this.elapsedTime;
       }
 
-      const boostRumble = this.flight.isBoosting ? 0.14 : 0;
-      const shakeAmt = this.cameraShakeTrauma * this.cameraShakeTrauma * 1.45 + boostRumble;
-      const hullShake = dmgFeedback.cameraShakeAmp;
-      const hullWaveX = Math.sin(this.elapsedTime * 31.0) * 0.6 + Math.cos(this.elapsedTime * 53.0) * 0.4;
-      const hullWaveY = Math.cos(this.elapsedTime * 27.0) * 0.6 + Math.sin(this.elapsedTime * 47.0) * 0.4;
+      const atmoBuffet =
+        this.flight.reentryHeat > 0.15
+          ? this.flight.reentryHeat * 0.16
+          : 0;
+      const traumaAmp = this.cameraShakeTrauma * this.cameraShakeTrauma * 0.95 + atmoBuffet + dmgFeedback.cameraShakeAmp;
+      const waveX = Math.sin(this.elapsedTime * 31.0) * 0.6 + Math.cos(this.elapsedTime * 53.0) * 0.4;
+      const waveY = Math.cos(this.elapsedTime * 27.0) * 0.6 + Math.sin(this.elapsedTime * 47.0) * 0.4;
+      // Apply shake purely along camera transverse Right & Up axes so longitudinal camera-to-ship distance NEVER glitches!
+      _v1.set(1, 0, 0).applyQuaternion(this.playerModel.root.quaternion);
+      _v2.set(0, 1, 0).applyQuaternion(this.playerModel.root.quaternion);
       this.camera.position.set(
-        this.camPos.x + (Math.random() - 0.5) * shakeAmt + hullWaveX * hullShake,
-        this.camPos.y + (Math.random() - 0.5) * shakeAmt + hullWaveY * hullShake,
-        this.camPos.z + (Math.random() - 0.5) * shakeAmt
+        this.camPos.x + (_v1.x * waveX + _v2.x * waveY) * traumaAmp,
+        this.camPos.y + (_v1.y * waveX + _v2.y * waveY) * traumaAmp,
+        this.camPos.z + (_v1.z * waveX + _v2.z * waveY) * traumaAmp
       );
-      this.camera.up.copy(_upLocal).applyQuaternion(shipQuat).normalize();
+      this.camera.up
+        .set(this.chaseCamState.up.x, this.chaseCamState.up.y, this.chaseCamState.up.z)
+        .normalize();
       this.camera.lookAt(this.camLook);
 
-      const targetFov = 60 + speedT * 17 + (this.flight.isBoosting ? 7 : 0);
-      this.camera.fov = THREE.MathUtils.damp(this.camera.fov, targetFov, 5.8, dt);
+      this.camera.fov = this.chaseCamState.fov;
       this.camera.updateProjectionMatrix();
 
       // Update location discovery rewards
@@ -1573,22 +2696,41 @@ export class AstrionEngine {
         r.model.updateAnimation(this.elapsedTime, r.state.speed > 40 ? 0.85 : 0.25, r.state.boosting, 0, 0);
       }
 
-      // Update autonomous drones + projectile collisions + pooled particle effects
+      // Update autonomous drones + projectile collisions + pooled velocity-aligned particle/streak effects
       this.updateDrones(simDt);
       this.effects.update(
         simDt,
         this.playerModel.root.position,
         this.playerModel.root.quaternion,
         this.flight.speed,
-        this.flight.isBoosting
+        this.flight.isBoosting,
+        this.flight.velocity,
+        this.flight.atmosphereFactor
       );
       this.resolveProjectileCollisions();
     }
 
-    // Update Planets (Frustum-Culled Cube-Sphere Quadtree LOD), Space Stations, Asteroid Fields, Atmosphere Fog
+    // Update Planets (Frustum-Culled Cube-Sphere Quadtree LOD), Space Stations, Asteroid Fields, Atmosphere Sky
     const nearestPlanet = this.planetManager.getPlanetById(this.flight.nearestPlanetId);
     const atmoColor = nearestPlanet ? _atmoColor.set(nearestPlanet.atmosphereColor) : null;
-    this.spaceEnv.update(this.camera.position, this.elapsedTime, atmoColor, this.flight.atmosphereFactor);
+    if (nearestPlanet) {
+      _planetUp
+        .set(
+          this.camera.position.x - nearestPlanet.position[0],
+          this.camera.position.y - nearestPlanet.position[1],
+          this.camera.position.z - nearestPlanet.position[2]
+        )
+        .normalize();
+    } else {
+      _planetUp.set(0, 1, 0);
+    }
+    this.spaceEnv.update(
+      this.camera.position,
+      this.elapsedTime,
+      atmoColor,
+      this.flight.atmosphereFactor,
+      _planetUp
+    );
     this.camera.updateMatrixWorld();
     this.planetManager.update(this.elapsedTime, simDt, this.camera);
     for (const st of this.stations) {
@@ -1700,7 +2842,7 @@ export class AstrionEngine {
       });
     };
 
-    for (const p of UNIVERSE_PLANETS) {
+    for (const p of this.planetarySystem.planets) {
       pushContact(p.id, p.name, 'planet', p.position[0], p.position[1], p.position[2], false);
     }
     for (const s of UNIVERSE_STATIONS) {
@@ -1750,7 +2892,7 @@ export class AstrionEngine {
     const forwardWorld = _v2.copy(_forwardLocal).applyQuaternion(this.playerModel.root.quaternion);
     const headingDeg = Math.round(((Math.atan2(forwardWorld.x, -forwardWorld.z) * 180) / Math.PI + 360) % 360);
     const shieldRecharging =
-      this.elapsedTime - this.lastDamagedTime > 4.0 && this.shield < spec.stats.maxShield - 0.5;
+      this.elapsedTime - this.lastDamagedTime > 3.2 && this.shield < spec.stats.maxShield - 0.5;
 
     const hullPctNow = (this.hull / Math.max(1, spec.stats.maxHull)) * 100;
     const dmgNow = computeDamageFeedback(hullPctNow, this.hitImpactPulse);
@@ -1758,11 +2900,15 @@ export class AstrionEngine {
     const snap: HudSnapshot = {
       phase: this.phase,
       mode: this.mode,
+      flightMode: this.settings.flightMode ?? 'assisted',
       speed: Math.round(this.flight.speed),
       maxSpeed: spec.stats.maxSpeed,
       throttle: Math.min(1, this.flight.speed / spec.stats.maxSpeed),
       targetThrottle: Math.round(this.touchInput.throttleSlider * 100),
       headingDeg,
+      visualBankDeg: Math.round(this.bankingState.angleDeg),
+      atmospherePct: Math.round(this.flight.atmosphereFactor * 100),
+      reentryHeat: Math.round(this.flight.reentryHeat * 100),
       boostEnergy: Math.round(this.flight.boostEnergy),
       isBoosting: this.flight.isBoosting,
       weaponHeat: Math.round(this.weaponHeat),
@@ -1777,9 +2923,23 @@ export class AstrionEngine {
             id: nearest.id,
             name: nearest.name,
             biome: nearest.biome,
+            planetClass: nearest.planetClass,
+            isMoon: nearest.isMoon,
             altitude: Math.round(this.flight.surfaceAltitude),
             inAtmosphere: this.flight.inAtmosphere,
             gravityPull: Math.round(this.flight.gravityPull * 10) / 10,
+            orbitalState: this.flight.orbitalState,
+            circularOrbitSpeed: Math.round(this.flight.circularOrbitSpeed),
+            escapeVelocity: Math.round(this.flight.escapeVelocity),
+            surfaceTempK: nearest.climate?.meanTempK,
+            overOcean: this.flight.overOcean,
+            overLava: this.flight.overLava,
+            periapsisAlt: this.flight.periapsisAlt,
+            apoapsisAlt: this.flight.apoapsisAlt,
+            orbitalEccentricity: this.flight.orbitalEccentricity,
+            machNumber: this.flight.machNumber,
+            surfaceFrictionMu: this.flight.surfaceFrictionMu,
+            gearCompressionPct: Math.round((this.flight.gearCompressionRatio ?? 0) * 100),
           }
         : null,
       nearestStationName,
@@ -1788,6 +2948,10 @@ export class AstrionEngine {
       radarRange: this.radarRange,
       damageSeverity: dmgNow.severity,
       hitImpact: Number(this.hitImpactPulse.toFixed(3)),
+      shipDamage: buildShipDamageHudSnapshot(this.shipDamage),
+      systemSeed: this.planetarySystem.seed,
+      systemName: this.planetarySystem.name,
+      starClass: this.planetarySystem.star.spectralClass,
       onlinePlayers: this.remoteShips.size + 1,
       matchTimeRemaining: Math.round(this.matchTimeRemaining),
       playerKills: this.playerKills,
@@ -1812,6 +2976,107 @@ export class AstrionEngine {
     this.callbacks.onHudUpdate(snap);
   }
 
+  private createApsisMarkerSprite(label: string, accentHex: string): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d');
+    if (ctx) {
+      ctx.clearRect(0, 0, 128, 64);
+      // Outer diamond reticle + crisp label
+      ctx.strokeStyle = accentHex;
+      ctx.lineWidth = 3;
+      ctx.fillStyle = 'rgba(4, 12, 26, 0.84)';
+      ctx.beginPath();
+      ctx.roundRect(14, 12, 100, 40, 8);
+      ctx.fill();
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = 'bold 22px "JetBrains Mono", monospace';
+      ctx.textAlign = 'center';
+      ctx.textBaseline = 'middle';
+      ctx.fillText(label, 64, 33);
+    }
+    const tex = new THREE.CanvasTexture(canvas);
+    tex.colorSpace = THREE.SRGBColorSpace;
+    const mat = new THREE.SpriteMaterial({
+      map: tex,
+      transparent: true,
+      opacity: 0.88,
+      depthWrite: false,
+      depthTest: false,
+      sizeAttenuation: false,
+    });
+    const sprite = new THREE.Sprite(mat);
+    sprite.scale.set(0.052, 0.026, 1);
+    sprite.visible = false;
+    return sprite;
+  }
+
+  private updateOrbitalTrajectoryVisual(dt: number) {
+    this.orbitPredictAccum += dt;
+    if (this.orbitPredictAccum < 0.065) return;
+    this.orbitPredictAccum = 0;
+
+    const nearest = this.planetManager.getPlanetById(this.flight.nearestPlanetId);
+    if (
+      !nearest ||
+      this.flight.speed < 8 ||
+      this.flight.surfaceTouchdown ||
+      this.flight.surfaceAltitude < 35
+    ) {
+      this.orbitTrajectoryGroup.visible = false;
+      return;
+    }
+
+    const pred = predictOrbitalTrajectory3D(
+      this.flight.position,
+      this.flight.velocity,
+      nearest,
+      this.planetarySystem.planets,
+      this.orbitTrajectoryBuffer,
+      96
+    );
+
+    if (pred.pointCount < 3 || pred.regime === 'none') {
+      this.orbitTrajectoryGroup.visible = false;
+      return;
+    }
+
+    this.orbitTrajectoryGroup.visible = true;
+    const posAttr = this.orbitTrajectoryGeometry.getAttribute('position') as THREE.BufferAttribute;
+    posAttr.needsUpdate = true;
+    this.orbitTrajectoryGeometry.setDrawRange(0, pred.pointCount);
+
+    if (pred.regime === 'suborbital') {
+      this.orbitTrajectoryMaterial.color.setHex(0xf59e0b); // Amber atmospheric/surface descent curve
+    } else if (pred.regime === 'hyperbolic') {
+      this.orbitTrajectoryMaterial.color.setHex(0x10b981); // Emerald hyperbolic escape curve
+    } else {
+      this.orbitTrajectoryMaterial.color.setHex(0x06b6d4); // Electric cyan stable Keplerian orbit
+    }
+
+    const updateMarker = (sprite: THREE.Sprite, pos: { x: number; y: number; z: number } | null) => {
+      if (!pos) {
+        sprite.visible = false;
+        return;
+      }
+      sprite.position.set(pos.x, pos.y, pos.z);
+      const camDist = this.camera.position.distanceTo(sprite.position);
+      if (camDist < 95) {
+        sprite.visible = false;
+        return;
+      }
+      sprite.visible = true;
+      sprite.scale.set(0.052, 0.026, 1);
+    };
+
+    updateMarker(this.peMarker, pred.pePosition);
+    updateMarker(this.apMarker, pred.apPosition);
+    updateMarker(this.impactMarker, pred.impactPosition);
+  }
+
   public dispose() {
     this.destroyed = true;
     cancelAnimationFrame(this.frameId);
@@ -1825,11 +3090,26 @@ export class AstrionEngine {
     window.removeEventListener('blur', this.onWindowBlur);
     document.removeEventListener('visibilitychange', this.onVisibilityChange);
     document.removeEventListener('pointerlockchange', this.onPointerLockChange);
+    this.renderer.domElement.removeEventListener('pointerdown', this.onCanvasPointerDown);
+    this.renderer.domElement.removeEventListener('pointermove', this.onCanvasPointerMove);
+    this.renderer.domElement.removeEventListener('pointerup', this.onCanvasPointerUp);
+    this.renderer.domElement.removeEventListener('pointercancel', this.onCanvasPointerUp);
+    this.renderer.domElement.removeEventListener('contextmenu', this.onCanvasContextMenu);
     this.renderer.domElement.removeEventListener('webglcontextlost', this.onContextLost);
     this.resizeObserver.disconnect();
 
     this.network.dispose();
     this.sound.dispose();
+    this.rapierWorld?.dispose();
+    this.rapierWorld = null;
+    this.orbitTrajectoryGeometry.dispose();
+    this.orbitTrajectoryMaterial.dispose();
+    this.peMarker.material.map?.dispose();
+    this.peMarker.material.dispose();
+    this.apMarker.material.map?.dispose();
+    this.apMarker.material.dispose();
+    this.impactMarker.material.map?.dispose();
+    this.impactMarker.material.dispose();
     this.playerModel.dispose();
     for (const r of this.remoteShips.values()) r.model.dispose();
     for (const d of this.drones) d.model.dispose();
@@ -1844,3 +3124,4 @@ export class AstrionEngine {
     this.renderer.domElement.remove();
   }
 }
+

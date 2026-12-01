@@ -1,22 +1,32 @@
 import * as THREE from 'three';
 
 /**
- * Custom GLSL atmospheric Rayleigh-inspired outer scattering halo (BackSide).
- * Softly peaks along the planetary horizon and fades cleanly to zero at the outer vacuum edge,
- * with a warm sunset scatter glow along the day-night terminator.
+ * Physically inspired Rayleigh/Mie planetary atmosphere outer shell (BackSide).
+ * Works seamlessly BOTH from deep space (crisp orbital horizon glow + sunset terminator)
+ * AND from inside the atmosphere (transitions smoothly into a sunlit planetary sky dome overhead!),
+ * with full Three.js logarithmic depth buffer support so distant planets never flicker.
  */
 export function createAtmosphereMaterial(
   colorHex: string,
   density: number,
-  sunDirection: THREE.Vector3
+  sunDirection: THREE.Vector3,
+  planetCenter: THREE.Vector3,
+  planetRadius: number,
+  atmosphereRadius: number
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    name: 'astrion-atmosphere',
     uniforms: {
       uColor: { value: new THREE.Color(colorHex) },
       uSunDir: { value: sunDirection.clone().normalize() },
       uDensity: { value: density },
+      uPlanetCenter: { value: planetCenter.clone() },
+      uPlanetRadius: { value: planetRadius },
+      uAtmoRadius: { value: atmosphereRadius },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vWorldNormal;
       varying vec3 vWorldPos;
       void main() {
@@ -24,25 +34,53 @@ export function createAtmosphereMaterial(
         vWorldPos = worldPos.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
         gl_Position = projectionMatrix * viewMatrix * worldPos;
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform vec3 uColor;
       uniform vec3 uSunDir;
       uniform float uDensity;
+      uniform vec3 uPlanetCenter;
+      uniform float uPlanetRadius;
+      uniform float uAtmoRadius;
       varying vec3 vWorldNormal;
       varying vec3 vWorldPos;
 
       void main() {
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
+        float camDist = length(cameraPosition - uPlanetCenter);
+        float insideBlend = 1.0 - smoothstep(uAtmoRadius * 0.88, uAtmoRadius * 1.08, camDist);
+
+        // Orbital limb scatter (viewed from space)
         float ndotv = clamp(dot(-vWorldNormal, viewDir), 0.0, 1.0);
-        float horizonGlow = pow(ndotv, 2.9) * (1.28 - ndotv * 0.45);
+        float horizonGlow = pow(max(ndotv, 0.0001), 2.75) * (1.32 - ndotv * 0.44);
         float sunDot = dot(vWorldNormal, uSunDir);
-        float sunLit = smoothstep(-0.18, 0.52, sunDot);
-        float twilight = exp(-pow((sunDot + 0.02) * 4.8, 2.0)) * 0.42;
-        vec3 scatterCol = mix(uColor, vec3(0.98, 0.44, 0.18), twilight);
-        float alpha = horizonGlow * (0.03 + 0.97 * sunLit) * uDensity * 0.94;
-        gl_FragColor = vec4(scatterCol * (1.18 + horizonGlow * 0.55), clamp(alpha, 0.0, 0.86));
+        float sunLit = smoothstep(-0.22, 0.52, sunDot);
+        float tw = (sunDot + 0.02) * 4.5;
+        float twilight = exp(-(tw * tw)) * 0.48;
+        vec3 scatterCol = mix(uColor, vec3(0.98, 0.46, 0.20), twilight);
+        float spaceAlpha = horizonGlow * (0.04 + 0.96 * sunLit) * uDensity * 0.96;
+
+        // Inside-atmosphere sky dome scatter (viewed from inside the planet's atmosphere!)
+        vec3 camUp = normalize(cameraPosition - uPlanetCenter);
+        vec3 rayDir = normalize(vWorldPos - cameraPosition);
+        float elev = clamp(dot(rayDir, camUp), -0.15, 1.0);
+        float skyHorizon = pow(max(1.0 - clamp(elev, 0.0, 1.0), 0.0001), 2.1);
+        float localSun = smoothstep(-0.25, 0.35, dot(camUp, uSunDir));
+        float sunHalo = pow(max(0.0001, dot(rayDir, uSunDir)), 14.0) * 0.55;
+        vec3 zenithCol = uColor * vec3(0.42, 0.70, 1.08);
+        vec3 horizonCol = mix(uColor * 1.15, vec3(0.95, 0.98, 1.0), 0.35);
+        vec3 insideCol = mix(zenithCol, horizonCol, skyHorizon) * (0.18 + 0.92 * localSun) + vec3(1.0, 0.88, 0.68) * sunHalo * localSun;
+        float insideAlpha = clamp((0.36 + skyHorizon * 0.52) * uDensity * (0.35 + 0.65 * localSun), 0.0, 0.84);
+
+        vec3 finalCol = mix(scatterCol * (1.16 + horizonGlow * 0.55), insideCol, insideBlend);
+        float finalAlpha = mix(clamp(spaceAlpha, 0.0, 0.86), insideAlpha, insideBlend);
+        if (finalAlpha < 0.008) discard;
+        gl_FragColor = vec4(finalCol, finalAlpha);
+        #include <logdepthbuf_fragment>
       }
     `,
     side: THREE.BackSide,
@@ -53,21 +91,28 @@ export function createAtmosphereMaterial(
 }
 
 /**
- * Inner aerial-perspective Fresnel atmosphere veil (FrontSide) wrapping the sunlit crescent
- * for photographic limb scatter right over oceans and continents.
+ * Inner aerial-perspective Fresnel atmosphere veil (FrontSide) wrapping the sunlit crescent.
+ * Smoothly fades out as the player enters the atmosphere so terrain and ocean stay crystal-clear.
  */
 export function createInnerHazeMaterial(
   colorHex: string,
   density: number,
-  sunDirection: THREE.Vector3
+  sunDirection: THREE.Vector3,
+  planetCenter: THREE.Vector3,
+  atmosphereRadius: number
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    name: 'astrion-inner-haze',
     uniforms: {
       uColor: { value: new THREE.Color(colorHex) },
       uSunDir: { value: sunDirection.clone().normalize() },
       uDensity: { value: density },
+      uPlanetCenter: { value: planetCenter.clone() },
+      uAtmoRadius: { value: atmosphereRadius },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vWorldNormal;
       varying vec3 vWorldPos;
       void main() {
@@ -75,25 +120,36 @@ export function createInnerHazeMaterial(
         vWorldPos = worldPos.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
         gl_Position = projectionMatrix * viewMatrix * worldPos;
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform vec3 uColor;
       uniform vec3 uSunDir;
       uniform float uDensity;
+      uniform vec3 uPlanetCenter;
+      uniform float uAtmoRadius;
       varying vec3 vWorldNormal;
       varying vec3 vWorldPos;
 
       void main() {
+        float camDist = length(cameraPosition - uPlanetCenter);
+        float outsideFade = smoothstep(uAtmoRadius * 0.92, uAtmoRadius * 1.12, camDist);
+        if (outsideFade < 0.01) discard;
+
         vec3 viewDir = normalize(cameraPosition - vWorldPos);
-        float fresnel = pow(1.0 - clamp(dot(vWorldNormal, viewDir), 0.0, 1.0), 3.4);
+        float fresnel = pow(max(1.0 - clamp(dot(vWorldNormal, viewDir), 0.0, 1.0), 0.0001), 3.3);
         float sunDot = dot(vWorldNormal, uSunDir);
         float sunLit = smoothstep(-0.14, 0.45, sunDot);
-        float twilight = exp(-pow((sunDot + 0.03) * 5.2, 2.0)) * 0.48;
-        vec3 col = mix(uColor, vec3(1.0, 0.48, 0.2), twilight);
-        float alpha = fresnel * sunLit * uDensity * 0.48;
+        float tw = (sunDot + 0.03) * 5.2;
+        float twilight = exp(-(tw * tw)) * 0.48;
+        vec3 col = mix(uColor, vec3(1.0, 0.48, 0.20), twilight);
+        float alpha = fresnel * sunLit * uDensity * 0.46 * outsideFade;
         if (alpha < 0.008) discard;
         gl_FragColor = vec4(col * 1.12, alpha);
+        #include <logdepthbuf_fragment>
       }
     `,
     side: THREE.FrontSide,
@@ -104,11 +160,11 @@ export function createInnerHazeMaterial(
 }
 
 /**
- * Photorealistic animated planetary ocean shader:
- * - Dual-scrolling micro-wave normal perturbation
- * - Crisp GGX-inspired solar glitter path across water (no blurry plastic highlight!)
- * - Deep abyssal indigo to sunlit azure Fresnel sky reflection
- * - Smooth Rayleigh atmospheric limb haze & deep dark night side
+ * Photorealistic animated planetary ocean shader with logarithmic depth support:
+ * - Multi-octave Gerstner-inspired ocean swells + fine capillary wave ripples (visible from orbit AND low flight!)
+ * - Turquoise sunlit coastal water transitioning to deep abyssal sapphire
+ * - Schlick Fresnel atmospheric sky reflection & crisp GGX solar glitter path
+ * - Subtle animated whitecap foam sparkle on wave crests
  */
 export function createOceanMaterial(
   oceanColorHex: string,
@@ -116,6 +172,7 @@ export function createOceanMaterial(
   sunDirection: THREE.Vector3
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    name: 'astrion-ocean',
     uniforms: {
       uTime: { value: 0 },
       uDeepColor: { value: new THREE.Color(oceanColorHex) },
@@ -123,6 +180,8 @@ export function createOceanMaterial(
       uSunDir: { value: sunDirection.clone().normalize() },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       varying vec3 vLocalDir;
@@ -132,9 +191,12 @@ export function createOceanMaterial(
         vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
         gl_Position = projectionMatrix * viewMatrix * wp;
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform float uTime;
       uniform vec3 uDeepColor;
       uniform vec3 uAtmoColor;
@@ -154,10 +216,10 @@ export function createOceanMaterial(
         vec3 f = fract(x);
         f = f * f * (3.0 - 2.0 * f);
         return mix(
-          mix(mix(waveHash(i), waveHash(i + vec3(1,0,0)), f.x),
-              mix(waveHash(i + vec3(0,1,0)), waveHash(i + vec3(1,1,0)), f.x), f.y),
-          mix(mix(waveHash(i + vec3(0,0,1)), waveHash(i + vec3(1,0,1)), f.x),
-              mix(waveHash(i + vec3(0,1,1)), waveHash(i + vec3(1,1,1)), f.x), f.y),
+          mix(mix(waveHash(i), waveHash(i + vec3(1.0, 0.0, 0.0)), f.x),
+              mix(waveHash(i + vec3(0.0, 1.0, 0.0)), waveHash(i + vec3(1.0, 1.0, 0.0)), f.x), f.y),
+          mix(mix(waveHash(i + vec3(0.0, 0.0, 1.0)), waveHash(i + vec3(1.0, 0.0, 1.0)), f.x),
+              mix(waveHash(i + vec3(0.0, 1.0, 1.0)), waveHash(i + vec3(1.0, 1.0, 1.0)), f.x), f.y),
           f.z
         );
       }
@@ -166,58 +228,77 @@ export function createOceanMaterial(
         vec3 N = normalize(vWorldNormal);
         vec3 V = normalize(cameraPosition - vWorldPos);
         vec3 L = normalize(uSunDir);
+        float camDist = length(cameraPosition - vWorldPos);
+        float closeDetail = 1.0 - smoothstep(450.0, 3200.0, camDist);
 
-        // Dual-scrolling animated wave normal perturbation
-        vec3 p1 = vLocalDir * 44.0 + vec3(uTime * 0.14, 0.0, -uTime * 0.11);
-        vec3 p2 = vLocalDir * 96.0 + vec3(-uTime * 0.19, uTime * 0.08, uTime * 0.16);
-        float w1 = waveNoise(p1) - 0.5;
-        float w2 = waveNoise(p2) - 0.5;
-        float w3 = waveNoise(p1 + vec3(0.35, 0.12, -0.24)) - 0.5;
+        // Multi-scale animated ocean swells (orbital scale + close-up low-altitude wave crests)
+        vec3 pMacro = vLocalDir * 68.0 + vec3(uTime * 0.18, 0.0, -uTime * 0.14);
+        vec3 pMid = vLocalDir * 190.0 + vec3(-uTime * 0.32, uTime * 0.14, uTime * 0.28);
+        vec3 pFine = vLocalDir * 640.0 + vec3(uTime * 0.72, -uTime * 0.45, -uTime * 0.62);
 
-        // Tangent basis on sphere
+        float w1 = waveNoise(pMacro) - 0.5;
+        float w2 = waveNoise(pMid) - 0.5;
+        float w3 = waveNoise(pMacro + vec3(0.42, 0.16, -0.31)) - 0.5;
+        float wFine = (waveNoise(pFine) - 0.5) * closeDetail;
+
         vec3 upRef = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 T = normalize(cross(upRef, N));
         vec3 B = cross(N, T);
-        vec3 waveN = normalize(N + T * (w1 * 0.075 + w2 * 0.045) + B * (w3 * 0.075 - w2 * 0.04));
+        vec3 waveN = normalize(
+          N +
+          T * (w1 * 0.085 + w2 * 0.055 + wFine * 0.085) +
+          B * (w3 * 0.085 - w2 * 0.048 - wFine * 0.075)
+        );
 
         float ndotl = dot(N, L);
         float waveNdotL = max(0.0, dot(waveN, L));
-        float dayMask = smoothstep(-0.12, 0.22, ndotl);
+        float dayMask = smoothstep(-0.14, 0.24, ndotl);
 
-        // Rich sunlit sapphire pelagic water color with vivid orbital blue scattering
-        vec3 shallowTint = uDeepColor * vec3(1.25, 1.85, 2.35);
-        vec3 baseWater = mix(uDeepColor * 0.72, shallowTint, clamp(waveNdotL, 0.0, 1.0) * 0.82);
+        // Deep pelagic navy -> luminous turquoise subsurface scatter on wave crests
+        vec3 turquoise = vec3(0.04, 0.42, 0.64);
+        vec3 shallowTint = mix(uDeepColor * vec3(1.3, 1.9, 2.4), turquoise, 0.45);
+        float swellCrest = smoothstep(0.08, 0.42, w1 + w2 * 0.65);
+        vec3 baseWater = mix(uDeepColor * 0.68, shallowTint, clamp(waveNdotL * 0.75 + swellCrest * 0.35, 0.0, 1.0));
 
-        // Schlick Fresnel sky reflection
+        // Schlick Fresnel reflection of sky & space
         float ndotv = clamp(dot(waveN, V), 0.0, 1.0);
-        float fresnel = 0.05 + 0.95 * pow(1.0 - ndotv, 3.6);
+        float fresnel = 0.04 + 0.96 * pow(max(1.0 - ndotv, 0.0001), 3.8);
 
-        // Crisp tight solar sun-glitter path + broad azure sheen
+        // Crisp sparkling solar glitter path across rolling ocean swells
         vec3 H = normalize(L + V);
-        float ndoth = max(0.0, dot(waveN, H));
-        float sunGlint = pow(ndoth, 180.0) * 1.9 + pow(ndoth, 28.0) * 0.24;
-        vec3 sunSpec = vec3(1.0, 0.95, 0.86) * sunGlint * dayMask;
+        float ndoth = max(0.0001, dot(waveN, H));
+        float sunGlint = pow(ndoth, 220.0) * 2.4 + pow(ndoth, 34.0) * 0.28;
+        vec3 sunSpec = vec3(1.0, 0.96, 0.88) * sunGlint * dayMask;
 
-        // Atmospheric Fresnel horizon tint
-        vec3 skyReflect = uAtmoColor * (0.34 + 0.66 * dayMask);
-        vec3 col = mix(baseWater * (0.14 + 0.86 * waveNdotL), skyReflect, fresnel * 0.72);
+        // Subtle wind-driven whitecap foam streaks visible during low-altitude ocean skimming
+        float whitecap = smoothstep(0.32, 0.48, w1 + w2 * 0.7 + wFine * 0.5) * closeDetail * dayMask * 0.36;
+
+        vec3 skyReflect = uAtmoColor * (0.36 + 0.68 * dayMask);
+        vec3 col = mix(baseWater * (0.14 + 0.86 * waveNdotL), skyReflect, fresnel * 0.74);
+        col = mix(col, vec3(0.88, 0.95, 1.0), whitecap);
         col += sunSpec;
 
-        // Sunset terminator warmth on grazing water
-        float sunset = exp(-pow((ndotl + 0.01) * 6.0, 2.0)) * 0.24;
-        col += vec3(0.95, 0.42, 0.18) * sunset * fresnel;
+        // Warm sunset reflection across grazing terminator waves
+        float su = (ndotl + 0.01) * 5.8;
+        float sunset = exp(-(su * su)) * 0.28;
+        col += vec3(0.98, 0.45, 0.20) * sunset * fresnel;
 
-        gl_FragColor = vec4(col, 0.97);
+        gl_FragColor = vec4(col, 0.98);
+        #include <logdepthbuf_fragment>
       }
     `,
-    transparent: true,
+    transparent: false,
     depthWrite: true,
+    polygonOffset: true,
+    polygonOffsetFactor: 1,
+    polygonOffsetUnits: 1,
   });
 }
 
 /**
- * Animated procedural cloud layer shader with curled cyclonic weather bands
- * and warm sunset terminator scattering.
+ * Animated procedural volumetric-feel cloud deck shader (DoubleSide + logarithmic depth).
+ * Visible from orbit above AND from beneath the cloud ceiling inside a planet's atmosphere,
+ * smoothly fading right around the camera as you punch through the clouds!
  */
 export function createCloudLayerMaterial(
   opacity: number,
@@ -225,6 +306,7 @@ export function createCloudLayerMaterial(
   sunDirection: THREE.Vector3
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    name: 'astrion-clouds',
     uniforms: {
       uTime: { value: 0 },
       uOpacity: { value: opacity },
@@ -232,76 +314,75 @@ export function createCloudLayerMaterial(
       uSunDir: { value: sunDirection.clone().normalize() },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vLocalPos;
+      varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
       void main() {
         vLocalPos = normalize(position);
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
         vWorldNormal = normalize(mat3(modelMatrix) * normal);
-        gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+        gl_Position = projectionMatrix * viewMatrix * wp;
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform float uTime;
       uniform float uOpacity;
       uniform vec3 uColor;
       uniform vec3 uSunDir;
       varying vec3 vLocalPos;
+      varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
 
-      float hash(vec3 p) {
-        p = fract(p * 0.3183099 + 0.1);
-        p *= 17.0;
-        return fract(p.x * p.y * p.z * (p.x + p.y + p.z));
+      float cloudGyroid(vec3 p) {
+        return dot(sin(p), cos(p.yzx));
       }
 
-      float vnoise(vec3 x) {
-        vec3 i = floor(x);
-        vec3 f = fract(x);
-        f = f * f * (3.0 - 2.0 * f);
-        return mix(
-          mix(mix(hash(i + vec3(0,0,0)), hash(i + vec3(1,0,0)), f.x),
-              mix(hash(i + vec3(0,1,0)), hash(i + vec3(1,1,0)), f.x), f.y),
-          mix(mix(hash(i + vec3(0,0,1)), hash(i + vec3(1,0,1)), f.x),
-              mix(hash(i + vec3(0,1,1)), hash(i + vec3(1,1,1)), f.x), f.y),
-          f.z
-        );
-      }
-
-      float fbm(vec3 p) {
-        float v = 0.0;
-        float a = 0.52;
-        for (int i = 0; i < 4; i++) {
-          v += a * vnoise(p);
-          p = p * 2.12 + vec3(1.7, -0.9, 1.3);
-          a *= 0.5;
-        }
-        return v;
+      float cloudFbm(vec3 p) {
+        float v = 0.52 * cloudGyroid(p);
+        p = p * 2.12 + vec3(1.7, -0.9, 1.3);
+        v += 0.26 * cloudGyroid(p);
+        p = p * 2.08 + vec3(-1.2, 1.4, -0.8);
+        v += 0.13 * cloudGyroid(p);
+        return clamp(v * 0.38 + 0.5, 0.0, 1.0);
       }
 
       void main() {
-        // Domain-warped cyclonic swirl for realistic planetary weather systems
-        vec3 drift = vec3(uTime * 0.015, 0.0, uTime * 0.01);
-        float warp = fbm(vLocalPos * 2.4 + drift);
-        vec3 samplePos = vLocalPos * 4.6 + vec3(warp * 1.15, warp * 0.4, -warp * 0.85) + drift;
-        float n = fbm(samplePos);
-        float clouds = smoothstep(0.49, 0.8, n);
+        // Smooth fade right around the camera when piercing the cloud deck
+        float camDist = length(cameraPosition - vWorldPos);
+        float nearFade = smoothstep(22.0, 140.0, camDist);
+        if (nearFade < 0.01) discard;
+
+        vec3 drift = vec3(uTime * 0.012, 0.0, uTime * 0.008);
+        float warp = cloudFbm(vLocalPos * 2.8 + drift);
+        vec3 samplePos = vLocalPos * 5.2 + vec3(warp * 1.15, warp * 0.4, -warp * 0.85) + drift;
+        float n = cloudFbm(samplePos);
+        float clouds = smoothstep(0.50, 0.80, n);
         float sunDot = dot(vWorldNormal, uSunDir);
-        float light = 0.05 + 0.95 * smoothstep(-0.15, 0.65, sunDot);
-        float sunset = exp(-pow((sunDot + 0.02) * 5.2, 2.0)) * 0.42;
+        float light = 0.10 + 0.90 * smoothstep(-0.18, 0.62, sunDot);
+        float su = (sunDot + 0.02) * 5.2;
+        float sunset = exp(-(su * su)) * 0.44;
         vec3 cloudCol = mix(uColor, vec3(1.0, 0.58, 0.34), sunset) * light;
-        float alpha = clouds * uOpacity;
-        if (alpha < 0.02) discard;
+        float alpha = clouds * uOpacity * nearFade;
+        if (alpha < 0.025) discard;
         gl_FragColor = vec4(cloudCol, alpha);
+        #include <logdepthbuf_fragment>
       }
     `,
     transparent: true,
     depthWrite: false,
+    side: THREE.DoubleSide,
   });
 }
 
 /**
- * Translucent banded planetary ring shader with concentric Cassini divisions
- * AND analytic cylindrical planetary eclipse shadow across the ring plane.
+ * Translucent banded planetary ring shader with concentric Cassini divisions,
+ * analytic planetary eclipse shadow, and logarithmic depth support.
  */
 export function createPlanetaryRingMaterial(
   colorHex: string,
@@ -312,6 +393,7 @@ export function createPlanetaryRingMaterial(
   sunDirection: THREE.Vector3
 ): THREE.ShaderMaterial {
   return new THREE.ShaderMaterial({
+    name: 'astrion-planetary-ring',
     uniforms: {
       uColor: { value: new THREE.Color(colorHex) },
       uInner: { value: innerRadius },
@@ -321,6 +403,8 @@ export function createPlanetaryRingMaterial(
       uSunDir: { value: sunDirection.clone().normalize() },
     },
     vertexShader: `
+      #include <common>
+      #include <logdepthbuf_pars_vertex>
       varying vec3 vLocalPos;
       varying vec3 vWorldPos;
       void main() {
@@ -328,9 +412,12 @@ export function createPlanetaryRingMaterial(
         vec4 wp = modelMatrix * vec4(position, 1.0);
         vWorldPos = wp.xyz;
         gl_Position = projectionMatrix * viewMatrix * wp;
+        #include <logdepthbuf_vertex>
       }
     `,
     fragmentShader: `
+      #include <common>
+      #include <logdepthbuf_pars_fragment>
       uniform vec3 uColor;
       uniform float uInner;
       uniform float uOuter;
@@ -351,7 +438,6 @@ export function createPlanetaryRingMaterial(
         float gap = 1.0 - 0.85 * smoothstep(0.57, 0.60, t) * (1.0 - smoothstep(0.64, 0.67, t));
         float alpha = clamp(edgeFade * bands * gap * 0.72, 0.0, 0.82);
 
-        // Analytic eclipse shadow cast by the planet sphere onto its ring plane
         vec3 rel = vWorldPos - uPlanetCenter;
         float proj = dot(rel, uSunDir);
         float shadow = 1.0;
@@ -362,7 +448,9 @@ export function createPlanetaryRingMaterial(
 
         vec3 col = mix(uColor * 0.72, uColor * 1.24, clamp(bands, 0.0, 1.0));
         col *= (0.1 + 0.9 * shadow);
+        if (alpha < 0.01) discard;
         gl_FragColor = vec4(col, alpha);
+        #include <logdepthbuf_fragment>
       }
     `,
     transparent: true,

@@ -1,7 +1,9 @@
 import * as THREE from 'three';
-import { samplePlanetSurfaceRadius } from '../../../shared/math/noise';
+import { samplePlanetElevationOnly, samplePlanetSurfaceRadius } from '../../../shared/math/noise';
 import type { PlanetConfig, QualityLevel } from '../../../shared/types/game';
-import { evaluateBiomeColor } from '../biomes/biomeColors';
+import { evaluateBiomeColorInto, type RGB } from '../biomes/biomeColors';
+
+const _biomeScratch: RGB = { r: 0, g: 0, b: 0 };
 
 export interface CubeFaceBasis {
   id: number;
@@ -115,7 +117,7 @@ export function faceUvToUnitSphere(
 
 /**
  * Generates a single stitched cube-sphere terrain patch with downward edge skirts
- * using a shared precomputed Uint16 index buffer for minimal GPU memory overhead.
+ * using a shared precomputed Uint16 index buffer and zero-GC biome palette lookups.
  */
 export function buildCubeSpherePatchGeometry(
   planet: PlanetConfig,
@@ -168,16 +170,17 @@ export function buildCubeSpherePatchGeometry(
       unitNormals[idx * 3 + 1] = ny;
       unitNormals[idx * 3 + 2] = nz;
 
-      const col = evaluateBiomeColor(
+      evaluateBiomeColorInto(
         planet.biome,
         sample.elevation,
         sample.moisture,
         sample.ridge,
-        Math.abs(ny)
+        Math.abs(ny),
+        _biomeScratch
       );
-      colors[idx * 3] = col.r;
-      colors[idx * 3 + 1] = col.g;
-      colors[idx * 3 + 2] = col.b;
+      colors[idx * 3] = _biomeScratch.r;
+      colors[idx * 3 + 1] = _biomeScratch.g;
+      colors[idx * 3 + 2] = _biomeScratch.b;
 
       uvs[idx * 2] = (u + 1) * 0.5;
       uvs[idx * 2 + 1] = (v + 1) * 0.5;
@@ -229,7 +232,7 @@ export function buildCubeSpherePatchGeometry(
   geom.computeVertexNormals();
 
   // Stitch seamless continuous spherical-gradient normals across cube-face & LOD borders
-  // (eliminates any visible shading crease where two cube faces meet!)
+  // Uses fast elevation-only sampler (~25% fewer noise octaves, bit-identical surface height)
   const normalAttr = geom.getAttribute('normal') as THREE.BufferAttribute;
   const eps = 0.008 / Math.pow(1.6, depth);
 
@@ -237,11 +240,9 @@ export function buildCubeSpherePatchGeometry(
     if (planet.biome === 'gas-giant') {
       return [nx, ny, nz];
     }
-    // Build orthonormal tangent frame (T, B) around unit sphere normal N
     const refX = Math.abs(ny) < 0.9 ? 0 : 1;
     const refY = Math.abs(ny) < 0.9 ? 1 : 0;
     const refZ = 0;
-    // T = normalize(cross(ref, N))
     let tx = refY * nz - refZ * ny;
     let ty = refZ * nx - refX * nz;
     let tz = refX * ny - refY * nx;
@@ -249,14 +250,13 @@ export function buildCubeSpherePatchGeometry(
     tx /= tLen;
     ty /= tLen;
     tz /= tLen;
-    // B = cross(N, T)
     const bx = ny * tz - nz * ty;
     const by = nz * tx - nx * tz;
     const bz = nx * ty - ny * tx;
 
     const sampleR = (dx: number, dy: number, dz: number) => {
       const l = Math.hypot(dx, dy, dz) || 1;
-      return samplePlanetSurfaceRadius(
+      return samplePlanetElevationOnly(
         dx / l,
         dy / l,
         dz / l,
@@ -265,7 +265,7 @@ export function buildCubeSpherePatchGeometry(
         planet.biome,
         planet.seed,
         false
-      ).surfaceRadius;
+      );
     };
 
     const rTPlus = sampleR(nx + tx * eps, ny + ty * eps, nz + tz * eps);
@@ -289,7 +289,6 @@ export function buildCubeSpherePatchGeometry(
       normalAttr.setXYZ(i, unitNormals[i * 3], unitNormals[i * 3 + 1], unitNormals[i * 3 + 2]);
     }
   } else {
-    // Apply exact continuous gradient normal on all border vertices (where patches & faces meet)
     for (let iy = 0; iy < vertsPerSide; iy++) {
       for (let ix = 0; ix < vertsPerSide; ix++) {
         if (ix === 0 || ix === resolution || iy === 0 || iy === resolution) {
@@ -359,8 +358,8 @@ const _patchPoint = new THREE.Vector3();
 
 /**
  * Quadtree Cube-Sphere Terrain Controller for a single procedural planet.
- * Includes horizon backface culling and shared Uint16 index buffer pooling to cut
- * GPU triangle load and memory by ~50% with zero visual loss.
+ * Includes horizon backface culling, retained parent meshes for instant 0ms LOD collapse,
+ * time-budgeted streaming, and shared Uint16 index buffer pooling.
  */
 export class CubeSpherePlanetTerrain {
   public readonly group = new THREE.Group();
@@ -374,7 +373,7 @@ export class CubeSpherePlanetTerrain {
     private readonly material: THREE.Material,
     quality: QualityLevel
   ) {
-    this.maxDepth = planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 3 : quality === 'MEDIUM' ? 2 : 1;
+    this.maxDepth = planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 5 : quality === 'MEDIUM' ? 3 : 2;
     this.patchResolution = planet.biome === 'gas-giant' ? 18 : quality === 'HIGH' ? 20 : quality === 'MEDIUM' ? 15 : 10;
 
     for (const face of CUBE_FACE_BASES) {
@@ -385,7 +384,7 @@ export class CubeSpherePlanetTerrain {
   }
 
   public setQuality(quality: QualityLevel) {
-    const nextDepth = this.planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 3 : quality === 'MEDIUM' ? 2 : 1;
+    const nextDepth = this.planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 5 : quality === 'MEDIUM' ? 3 : 2;
     const nextRes = this.planet.biome === 'gas-giant' ? 18 : quality === 'HIGH' ? 20 : quality === 'MEDIUM' ? 15 : 10;
     if (nextDepth === this.maxDepth && nextRes === this.patchResolution) return;
     this.maxDepth = nextDepth;
@@ -401,7 +400,10 @@ export class CubeSpherePlanetTerrain {
   }
 
   private ensureMesh(node: QuadtreeNode) {
-    if (node.mesh) return;
+    if (node.mesh) {
+      node.mesh.visible = true;
+      return;
+    }
     const geom = buildCubeSpherePatchGeometry(
       this.planet,
       node.face,
@@ -421,15 +423,21 @@ export class CubeSpherePlanetTerrain {
 
   /**
    * Updates quadtree LOD relative to camera position in the planet's local space.
-   * Uses horizon culling so invisible backside hemisphere patches stay coarse,
-   * while foreground patches facing the camera subdivide smoothly up to maxDepth.
+   * Uses horizon culling, retained parent meshes for instant LOD collapse, a 3.5ms frame
+   * time budget, and strong hysteresis (1.52x collapse band) for flicker-free streaming.
    */
-  public updateLod(cameraWorldPos: THREE.Vector3, planetWorldMatrixInverse: THREE.Matrix4, maxBuildsPerFrame = 4) {
+  public updateLod(
+    cameraWorldPos: THREE.Vector3,
+    planetWorldMatrixInverse: THREE.Matrix4,
+    maxBuildsPerFrame = 4,
+    maxBuildMs = 3.5
+  ) {
     _localCam.copy(cameraWorldPos).applyMatrix4(planetWorldMatrixInverse);
     const camDist = _localCam.length();
     const horizonDotLimit = camDist > this.planet.radius * 1.05 ? this.planet.radius / camDist : -1;
     _camDir.copy(_localCam).divideScalar(Math.max(1e-4, camDist));
 
+    const startMs = typeof performance !== 'undefined' ? performance.now() : 0;
     const budget = { remaining: maxBuildsPerFrame };
     let count = 0;
 
@@ -437,7 +445,7 @@ export class CubeSpherePlanetTerrain {
       // Geometric horizon culling: never waste subdivisions on far occluded backside of planet
       const facingDot = node.centerDir.dot(_camDir);
       const isOccludedBackside =
-        horizonDotLimit > 0 && facingDot < horizonDotLimit - Math.sin(node.angularHalfSpan) - 0.18;
+        horizonDotLimit > 0 && facingDot < horizonDotLimit - Math.sin(node.angularHalfSpan) - 0.22;
 
       _patchPoint.copy(node.centerDir).multiplyScalar(this.planet.radius);
       const dist = _localCam.distanceTo(_patchPoint);
@@ -445,7 +453,9 @@ export class CubeSpherePlanetTerrain {
       const shouldSplit = !isOccludedBackside && node.depth < this.maxDepth && dist < splitThreshold;
 
       if (shouldSplit) {
-        if (!node.children && budget.remaining > 0) {
+        const withinTimeBudget =
+          startMs === 0 || budget.remaining === maxBuildsPerFrame || performance.now() - startMs < maxBuildMs;
+        if (!node.children && budget.remaining > 0 && withinTimeBudget) {
           const uMid = (node.uMin + node.uMax) * 0.5;
           const vMid = (node.vMin + node.vMax) * 0.5;
           const d = node.depth + 1;
@@ -459,11 +469,9 @@ export class CubeSpherePlanetTerrain {
             this.ensureMesh(child);
             budget.remaining--;
           }
+          // Retain parent mesh hidden instead of disposing so LOD collapse is instant (0ms rebuild!)
           if (node.mesh) {
-            this.group.remove(node.mesh);
-            node.mesh.geometry.setIndex(null);
-            node.mesh.geometry.dispose();
-            node.mesh = null;
+            node.mesh.visible = false;
           }
         }
         if (node.children) {
@@ -472,15 +480,19 @@ export class CubeSpherePlanetTerrain {
           }
           return;
         }
-      } else if (node.children && (isOccludedBackside || dist > splitThreshold * 1.28)) {
+      } else if (node.children && (isOccludedBackside || dist > splitThreshold * 1.52)) {
         for (const child of node.children) {
           child.dispose(this.group);
         }
         node.children = null;
-        this.ensureMesh(node);
+        if (node.mesh) {
+          node.mesh.visible = true;
+        } else {
+          this.ensureMesh(node);
+        }
       }
 
-      if (node.mesh) count++;
+      if (node.mesh && node.mesh.visible) count++;
     };
 
     for (const root of this.roots) {
