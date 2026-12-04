@@ -192,3 +192,122 @@ test('evaluateLandingGearSuspension computes Hookes Law spring-damper support on
   assert.ok(gear.compressionRatio > 0.1 && gear.compressionRatio <= 1.0);
   assert.ok(gear.normalSupportAccel > 15, 'Compressed strut descending into slope must produce upward support acceleration');
 });
+
+test('predictOrbitalTrajectory3D models atmospheric drag & exact 3D procedural terrain impact inside planets', async () => {
+  const { samplePlanetElevationOnly } = await import('../math/noise');
+  const terra = UNIVERSE_PLANETS[0]; // Earth-like world with real atmosphere, terrain & ocean
+  const airlessTwin = {
+    ...terra,
+    id: 'airless-twin',
+    biome: 'barren' as const,
+    planetClass: 'barren' as const,
+    atmosphereDensity: 0,
+    atmosphereProfile: undefined,
+  };
+
+  // Start inside terra's atmosphere at +380m altitude with high tangential velocity
+  const startR = terra.radius + 380;
+  const pos = {
+    x: terra.position[0] + startR,
+    y: terra.position[1],
+    z: terra.position[2],
+  };
+  const vel = { x: -18, y: 0, z: 260 };
+
+  const bufAtmo = new Float32Array(144 * 3);
+  const colAtmo = new Float32Array(144 * 3);
+  const bufVac = new Float32Array(144 * 3);
+
+  const atmoPred = predictOrbitalTrajectory3D(pos, vel, terra, [terra], bufAtmo, 144, {
+    shipId: 'vanguard',
+    shipMassTonnes: 12.5,
+    statDragArea: 0.014,
+    outColorsRGB: colAtmo,
+    hullClearanceRadius: 4.2,
+  });
+
+  const vacPred = predictOrbitalTrajectory3D(pos, vel, airlessTwin, [airlessTwin], bufVac, 144, {
+    shipId: 'vanguard',
+    shipMassTonnes: 12.5,
+    statDragArea: 0.014,
+    hullClearanceRadius: 4.2,
+  });
+
+  assert.equal(atmoPred.inAtmospherePrediction, true);
+  assert.equal(atmoPred.aerobrakingDetected, true);
+  assert.equal(atmoPred.regime, 'suborbital');
+  assert.ok(atmoPred.impactPosition !== null, 'Atmospheric trajectory should compute exact impact point');
+  assert.ok(atmoPred.timeToImpactSec !== null && atmoPred.timeToImpactSec > 0);
+  assert.ok(atmoPred.impactSpeedMs !== null && atmoPred.impactSpeedMs > 0);
+
+  // Atmospheric drag must slow down the craft and bring impact closer in downrange distance than vacuum!
+  const atmoRange = Math.hypot(
+    atmoPred.impactPosition.x - pos.x,
+    atmoPred.impactPosition.y - pos.y,
+    atmoPred.impactPosition.z - pos.z
+  );
+  if (vacPred.impactPosition) {
+    const vacRange = Math.hypot(
+      vacPred.impactPosition.x - pos.x,
+      vacPred.impactPosition.y - pos.y,
+      vacPred.impactPosition.z - pos.z
+    );
+    assert.ok(
+      atmoRange < vacRange * 0.85,
+      `Expected atmospheric drag to shorten downrange impact distance (${atmoRange.toFixed(1)}m vs vacuum ${vacRange.toFixed(1)}m)`
+    );
+  }
+
+  // Verify impact point lands precisely on the true 3D procedural terrain/ocean surface + 4.2m hull clearance!
+  const imp = atmoPred.impactPosition;
+  const dx = imp.x - terra.position[0];
+  const dy = imp.y - terra.position[1];
+  const dz = imp.z - terra.position[2];
+  const impDist = Math.hypot(dx, dy, dz);
+  const rawSurfR = samplePlanetElevationOnly(
+    dx / impDist,
+    dy / impDist,
+    dz / impDist,
+    terra.radius,
+    terra.terrainHeight,
+    terra.biome,
+    terra.seed,
+    false
+  );
+  const expectedSurfR = terra.hasOcean ? Math.max(terra.radius, rawSurfR) : rawSurfR;
+  const expectedCollisionR = expectedSurfR + 4.2;
+  assert.ok(
+    Math.abs(impDist - expectedCollisionR) < 1.0,
+    `Impact radius (${impDist.toFixed(2)}) must match true 3D terrain/ocean surface + clearance (${expectedCollisionR.toFixed(2)}) within 1m`
+  );
+
+  // Verify per-vertex phase color buffer shifted to warm amber/crimson for atmospheric impact descent
+  const lastIdx = (atmoPred.pointCount - 1) * 3;
+  assert.ok(colAtmo[0] > 0.7 && colAtmo[0] > colAtmo[2], 'Atmospheric descent should start warm amber');
+  assert.ok(colAtmo[lastIdx] > colAtmo[lastIdx + 1], 'Near-impact vertex should glow crimson-red');
+});
+
+test('predictOrbitalTrajectory3D detects exo-atmospheric ATMO entry interface on reentry dive', () => {
+  const terra = UNIVERSE_PLANETS[0];
+  const startR = terra.atmosphereRadius + 420;
+  const pos = {
+    x: terra.position[0] + startR,
+    y: terra.position[1],
+    z: terra.position[2],
+  };
+  const vel = { x: -120, y: 0, z: 180 };
+  const buf = new Float32Array(144 * 3);
+
+  const pred = predictOrbitalTrajectory3D(pos, vel, terra, [terra], buf, 144);
+  assert.ok(pred.atmoEntryPosition !== null, 'Reentry dive from space should detect ATMO entry point');
+  const entryDist = Math.hypot(
+    pred.atmoEntryPosition.x - terra.position[0],
+    pred.atmoEntryPosition.y - terra.position[1],
+    pred.atmoEntryPosition.z - terra.position[2]
+  );
+  assert.ok(
+    Math.abs(entryDist - terra.atmosphereRadius) < 12,
+    `ATMO entry radius (${entryDist.toFixed(1)}) should match atmosphereRadius (${terra.atmosphereRadius})`
+  );
+  assert.equal(pred.inAtmospherePrediction, true);
+});

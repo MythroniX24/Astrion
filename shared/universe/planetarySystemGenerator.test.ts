@@ -202,9 +202,9 @@ test('stepOrbitalSystem advances planets around star and moons around moving par
 });
 
 test('computePlanetaryClimate and computeHillRadius follow physical scaling laws', () => {
-  const innerHot = computePlanetaryClimate(18000, 1.0, 0.25, 1.0, false, false, 15, 0.1, 0.7);
-  const habitable = computePlanetaryClimate(62000, 1.0, 0.3, 1.0, false, false, 23, 0.7, 0);
-  const outerFrozen = computePlanetaryClimate(210000, 1.0, 0.6, 0.4, false, false, 18, 0.8, 0);
+  const innerHot = computePlanetaryClimate(180000, 1.0, 0.25, 1.0, false, false, 15, 0.1, 0.7);
+  const habitable = computePlanetaryClimate(620000, 1.0, 0.3, 1.0, false, false, 23, 0.7, 0);
+  const outerFrozen = computePlanetaryClimate(2100000, 1.0, 0.6, 0.4, false, false, 18, 0.8, 0);
 
   assert.ok(innerHot.meanTempK > habitable.meanTempK);
   assert.ok(habitable.meanTempK > outerFrozen.meanTempK);
@@ -274,8 +274,8 @@ test('flagship Aurelia Sector primary planets have strictly monotonic physical 3
       planet.position[2] - starPos[2]
     );
     assert.ok(
-      dist > prevDist + 8000,
-      `Planet ${id} physical 3D distance from star (${dist.toFixed(0)}m) must exceed previous planet (${prevDist.toFixed(0)}m)`
+      dist > prevDist + 80000,
+      `Planet ${id} physical 3D distance from star (${dist.toFixed(0)}m) must exceed previous planet (${prevDist.toFixed(0)}m) by >80km`
     );
     assert.ok(planet.velocity && Math.hypot(...planet.velocity) > 0, `Planet ${id} must have live 3D orbital velocity`);
     prevDist = dist;

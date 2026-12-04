@@ -64,20 +64,25 @@ export function createAtmosphereMaterial(
         vec3 scatterCol = mix(uColor, vec3(0.98, 0.46, 0.20), twilight);
         float spaceAlpha = horizonGlow * (0.04 + 0.96 * sunLit) * uDensity * 0.96;
 
-        // Inside-atmosphere sky dome scatter (viewed from inside the planet's atmosphere!)
-        vec3 camUp = normalize(cameraPosition - uPlanetCenter);
-        vec3 rayDir = normalize(vWorldPos - cameraPosition);
-        float elev = clamp(dot(rayDir, camUp), -0.15, 1.0);
-        float skyHorizon = pow(max(1.0 - clamp(elev, 0.0, 1.0), 0.0001), 2.1);
-        float localSun = smoothstep(-0.25, 0.35, dot(camUp, uSunDir));
-        float sunHalo = pow(max(0.0001, dot(rayDir, uSunDir)), 14.0) * 0.55;
-        vec3 zenithCol = uColor * vec3(0.42, 0.70, 1.08);
-        vec3 horizonCol = mix(uColor * 1.15, vec3(0.95, 0.98, 1.0), 0.35);
-        vec3 insideCol = mix(zenithCol, horizonCol, skyHorizon) * (0.18 + 0.92 * localSun) + vec3(1.0, 0.88, 0.68) * sunHalo * localSun;
-        float insideAlpha = clamp((0.36 + skyHorizon * 0.52) * uDensity * (0.35 + 0.65 * localSun), 0.0, 0.84);
+        vec3 finalCol = scatterCol * (1.16 + horizonGlow * 0.55);
+        float finalAlpha = clamp(spaceAlpha, 0.0, 0.86);
 
-        vec3 finalCol = mix(scatterCol * (1.16 + horizonGlow * 0.55), insideCol, insideBlend);
-        float finalAlpha = mix(clamp(spaceAlpha, 0.0, 0.86), insideAlpha, insideBlend);
+        // Inside-atmosphere sky dome scatter (evaluated only when near or inside the planet's atmosphere!)
+        if (insideBlend > 0.001) {
+          vec3 camUp = normalize(cameraPosition - uPlanetCenter);
+          vec3 rayDir = normalize(vWorldPos - cameraPosition);
+          float elev = clamp(dot(rayDir, camUp), -0.15, 1.0);
+          float skyHorizon = pow(max(1.0 - clamp(elev, 0.0, 1.0), 0.0001), 2.4);
+          float localSun = smoothstep(-0.25, 0.35, dot(camUp, uSunDir));
+          float sunHalo = pow(max(0.0001, dot(rayDir, uSunDir)), 18.0) * 0.38;
+          vec3 zenithCol = uColor * vec3(0.22, 0.45, 0.82);
+          vec3 horizonCol = mix(uColor * 0.78, vec3(0.68, 0.84, 0.96), 0.28);
+          vec3 insideCol = mix(zenithCol, horizonCol, skyHorizon) * (0.16 + 0.72 * localSun) + vec3(1.0, 0.86, 0.64) * sunHalo * localSun;
+          float insideAlpha = clamp((0.20 + skyHorizon * 0.34) * uDensity * (0.35 + 0.65 * localSun), 0.0, 0.52);
+          finalCol = mix(finalCol, insideCol, insideBlend);
+          finalAlpha = mix(finalAlpha, insideAlpha, insideBlend);
+        }
+
         if (finalAlpha < 0.008) discard;
         gl_FragColor = vec4(finalCol, finalAlpha);
         #include <logdepthbuf_fragment>
@@ -234,12 +239,15 @@ export function createOceanMaterial(
         // Multi-scale animated ocean swells (orbital scale + close-up low-altitude wave crests)
         vec3 pMacro = vLocalDir * 68.0 + vec3(uTime * 0.18, 0.0, -uTime * 0.14);
         vec3 pMid = vLocalDir * 190.0 + vec3(-uTime * 0.32, uTime * 0.14, uTime * 0.28);
-        vec3 pFine = vLocalDir * 640.0 + vec3(uTime * 0.72, -uTime * 0.45, -uTime * 0.62);
 
         float w1 = waveNoise(pMacro) - 0.5;
         float w2 = waveNoise(pMid) - 0.5;
         float w3 = waveNoise(pMacro + vec3(0.42, 0.16, -0.31)) - 0.5;
-        float wFine = (waveNoise(pFine) - 0.5) * closeDetail;
+        float wFine = 0.0;
+        if (closeDetail > 0.005) {
+          vec3 pFine = vLocalDir * 640.0 + vec3(uTime * 0.72, -uTime * 0.45, -uTime * 0.62);
+          wFine = (waveNoise(pFine) - 0.5) * closeDetail;
+        }
 
         vec3 upRef = abs(N.y) < 0.99 ? vec3(0.0, 1.0, 0.0) : vec3(1.0, 0.0, 0.0);
         vec3 T = normalize(cross(upRef, N));
@@ -295,23 +303,75 @@ export function createOceanMaterial(
   });
 }
 
+export interface CloudLayerMaterialOptions {
+  shadowColorHex?: string;
+  coverage?: number;
+  scale?: number;
+  windSpeed?: number;
+  windDirRad?: number;
+  patternType?: 'cumulus' | 'cirrus' | 'stratus' | 'storm-bands' | 'dust-veil' | 'ash-plume';
+  turbulence?: number;
+}
+
+function cloudPatternToMode(
+  pattern?: CloudLayerMaterialOptions['patternType']
+): number {
+  switch (pattern) {
+    case 'cirrus':
+      return 1;
+    case 'stratus':
+      return 2;
+    case 'storm-bands':
+      return 3;
+    case 'dust-veil':
+      return 4;
+    case 'ash-plume':
+      return 5;
+    case 'cumulus':
+    default:
+      return 0;
+  }
+}
+
 /**
- * Animated procedural volumetric-feel cloud deck shader (DoubleSide + logarithmic depth).
+ * Multi-layer animated procedural volumetric-feel cloud deck shader (DoubleSide + logarithmic depth).
+ * Renders planet-specific cumulus, high wispy cirrus, stratus sheets, sheared gas-giant storm bands,
+ * sweeping desert dust veils, or dark volcanic ash plumes with self-shadowing and wind advection.
  * Visible from orbit above AND from beneath the cloud ceiling inside a planet's atmosphere,
- * smoothly fading right around the camera as you punch through the clouds!
+ * smoothly fading around the camera as the ship pierces through each cloud layer!
  */
 export function createCloudLayerMaterial(
   opacity: number,
   tintHex: string,
-  sunDirection: THREE.Vector3
+  sunDirection: THREE.Vector3,
+  options?: CloudLayerMaterialOptions
 ): THREE.ShaderMaterial {
+  const shadowHex = options?.shadowColorHex ?? '#6b7e96';
+  const coverage = options?.coverage ?? 0.55;
+  const scale = options?.scale ?? 5.2;
+  const windSpeed = options?.windSpeed ?? 18;
+  const windDirRad = options?.windDirRad ?? 0.35;
+  const turbulence = options?.turbulence ?? 0.35;
+  const patternMode = cloudPatternToMode(options?.patternType);
+
   return new THREE.ShaderMaterial({
-    name: 'astrion-clouds',
+    name: `astrion-clouds-${patternMode}`,
     uniforms: {
       uTime: { value: 0 },
       uOpacity: { value: opacity },
       uColor: { value: new THREE.Color(tintHex) },
+      uShadowColor: { value: new THREE.Color(shadowHex) },
       uSunDir: { value: sunDirection.clone().normalize() },
+      uCoverage: { value: coverage },
+      uScale: { value: scale },
+      uWindVec: {
+        value: new THREE.Vector2(
+          Math.cos(windDirRad) * Math.min(0.06, 0.004 + windSpeed * 0.00045),
+          Math.sin(windDirRad) * Math.min(0.06, 0.004 + windSpeed * 0.00045)
+        ),
+      },
+      uTurbulence: { value: turbulence },
+      uPatternMode: { value: patternMode },
     },
     vertexShader: `
       #include <common>
@@ -334,7 +394,13 @@ export function createCloudLayerMaterial(
       uniform float uTime;
       uniform float uOpacity;
       uniform vec3 uColor;
+      uniform vec3 uShadowColor;
       uniform vec3 uSunDir;
+      uniform float uCoverage;
+      uniform float uScale;
+      uniform vec2 uWindVec;
+      uniform float uTurbulence;
+      uniform float uPatternMode;
       varying vec3 vLocalPos;
       varying vec3 vWorldPos;
       varying vec3 vWorldNormal;
@@ -355,21 +421,56 @@ export function createCloudLayerMaterial(
       void main() {
         // Smooth fade right around the camera when piercing the cloud deck
         float camDist = length(cameraPosition - vWorldPos);
-        float nearFade = smoothstep(22.0, 140.0, camDist);
+        float nearFade = smoothstep(16.0, 110.0, camDist);
         if (nearFade < 0.01) discard;
 
-        vec3 drift = vec3(uTime * 0.012, 0.0, uTime * 0.008);
-        float warp = cloudFbm(vLocalPos * 2.8 + drift);
-        vec3 samplePos = vLocalPos * 5.2 + vec3(warp * 1.15, warp * 0.4, -warp * 0.85) + drift;
+        vec3 drift = vec3(uTime * uWindVec.x, uTime * 0.0025 * uTurbulence, uTime * uWindVec.y);
+        vec3 baseP = vLocalPos;
+
+        // Shape domain per planetary cloud morphology
+        if (uPatternMode > 0.5 && uPatternMode < 1.5) {
+          // Cirrus: fine stretched high-altitude filaments
+          baseP = vec3(vLocalPos.x * 0.72, vLocalPos.y * 2.15, vLocalPos.z * 0.72);
+        } else if (uPatternMode > 1.5 && uPatternMode < 2.5) {
+          // Stratus: wide horizontal blanket sheets
+          baseP = vec3(vLocalPos.x * 0.85, vLocalPos.y * 1.45, vLocalPos.z * 0.85);
+        } else if (uPatternMode > 2.5 && uPatternMode < 3.5) {
+          // Storm bands: latitudinally sheared jetstream belts
+          float shear = sin(vLocalPos.y * 14.0) * 0.26;
+          baseP = vec3(vLocalPos.x * 0.55 + shear, vLocalPos.y * 2.65, vLocalPos.z * 0.55 - shear);
+        } else if (uPatternMode > 3.5 && uPatternMode < 4.5) {
+          // Dust veil: sweeping broad planetary haze fronts
+          baseP = vec3(vLocalPos.x * 0.78, vLocalPos.y * 1.12, vLocalPos.z * 0.78);
+        } else if (uPatternMode > 4.5) {
+          // Ash plume: turbulent convective volcanic billowing
+          baseP = vLocalPos * 1.18;
+        }
+
+        float warpStrength = 0.72 + uTurbulence * 0.95;
+        float warp = cloudFbm(baseP * (uScale * 0.54) + drift);
+        vec3 samplePos = baseP * uScale + vec3(warp * warpStrength, warp * 0.36, -warp * warpStrength * 0.78) + drift * 1.35;
         float n = cloudFbm(samplePos);
-        float clouds = smoothstep(0.50, 0.80, n);
+
+        // Second higher-frequency billow detail for cumulus / ash / storm structure
+        float detail = cloudFbm(samplePos * 2.15 - drift * 0.7);
+        float combined = mix(n, n * 0.72 + detail * 0.28, clamp(0.25 + uTurbulence * 0.6, 0.0, 0.85));
+
+        float thresh = clamp(0.84 - uCoverage * 0.58, 0.16, 0.76);
+        float softness = (uPatternMode > 3.5 && uPatternMode < 4.5) ? 0.34 : 0.24;
+        float clouds = smoothstep(thresh, min(0.98, thresh + softness), combined);
+
         float sunDot = dot(vWorldNormal, uSunDir);
         float light = 0.10 + 0.90 * smoothstep(-0.18, 0.62, sunDot);
         float su = (sunDot + 0.02) * 5.2;
         float sunset = exp(-(su * su)) * 0.44;
-        vec3 cloudCol = mix(uColor, vec3(1.0, 0.58, 0.34), sunset) * light;
+
+        // Self-shadowing between cloud underside/troughs and sunlit billowing tops
+        float selfLit = clamp(0.28 + 0.72 * smoothstep(thresh, min(0.99, thresh + 0.35), n) * smoothstep(-0.16, 0.52, sunDot), 0.0, 1.0);
+        vec3 baseTint = mix(uShadowColor, uColor, selfLit);
+        vec3 cloudCol = mix(baseTint, vec3(1.0, 0.58, 0.34), sunset) * light;
+
         float alpha = clouds * uOpacity * nearFade;
-        if (alpha < 0.025) discard;
+        if (alpha < 0.02) discard;
         gl_FragColor = vec4(cloudCol, alpha);
         #include <logdepthbuf_fragment>
       }

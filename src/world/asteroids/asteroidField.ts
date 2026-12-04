@@ -123,9 +123,13 @@ export function createAsteroidFields(
       inst.instanceMatrix.needsUpdate = true;
       if (inst.instanceColor) inst.instanceColor.needsUpdate = true;
       inst.computeBoundingSphere();
+      inst.matrixAutoUpdate = false;
+      inst.updateMatrix();
       container.add(inst);
     }
 
+    container.matrixAutoUpdate = false;
+    container.updateMatrix();
     group.add(container);
     const cullDist = belt.outerRadius + 4600;
     beltGroups.push({

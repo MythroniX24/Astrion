@@ -1,4 +1,5 @@
 import { createSeededRandom } from '../math/noise';
+import { generatePlanetaryAtmosphereProfile } from '../physics/planetaryAtmosphere';
 import type {
   OrbitalElements,
   PlanetBiomeType,
@@ -29,12 +30,11 @@ import type {
 
 export const AURELIA_DEFAULT_SEED = 20261128;
 
-// Simulation scale constant: 1 AU equivalent = 62,000 meters in our playable open-world sector
-const SIM_AU_METERS = 62000;
+// Simulation scale constant: 1 AU equivalent = 620,000 meters in our 10x open-world sector
+const SIM_AU_METERS = 620000;
 const EARTH_MASS_IN_SOLAR = 3.003e-6;
-// Visual orbital angular speed multiplier so planets and moons visibly orbit over long sessions
-// without destabilizing flight navigation or breaking station rendezvous.
-const SIM_STAR_MU_BASE = 1.2e5;
+// Visual orbital angular speed multiplier scaled by 10^3 for 10x orbital semi-major axes
+const SIM_STAR_MU_BASE = 1.2e8;
 const SIM_PLANET_MU_SCALE = 0.18;
 
 const STAR_PREFIXES = [
@@ -440,10 +440,10 @@ function generateMoonsForPlanet(
     const isForced = m === 0 && Boolean(forcedFirstMoon);
     const moonRadius = isForced && forcedFirstMoon?.radius
       ? forcedFirstMoon.radius
-      : Math.round(clamp(parent.radius * (0.14 + rng() * 0.14), 680, Math.min(2250, parent.radius * 0.42)));
+      : Math.round(clamp(parent.radius * (0.14 + rng() * 0.14), 3400, Math.min(11250, parent.radius * 0.42)));
 
     const moonMassEarth = Number(
-      Math.max(0.004, Math.pow(moonRadius / 4200, 3) * (0.72 + rng() * 0.35)).toFixed(4)
+      Math.max(0.004, Math.pow(moonRadius / 21000, 3) * (0.72 + rng() * 0.35)).toFixed(4)
     );
     const moonDensity = Number((2.2 + rng() * 2.1).toFixed(2));
     const moonEcc = isForced ? 0.02 : Number((0.01 + rng() * 0.055).toFixed(3));
@@ -464,7 +464,7 @@ function generateMoonsForPlanet(
 
     const semiMajorAxis = isForced
       ? Math.max(minStart + moonRadius * 1.7, Math.min(stableOuter * 0.82, parent.radius * 3.15))
-      : minOrbitA + rng() * Math.max(120, (maxOrbitA - minOrbitA) * 0.55);
+      : minOrbitA + rng() * Math.max(600, (maxOrbitA - minOrbitA) * 0.55);
 
     const moonPeriod = Math.max(
       180,
@@ -508,8 +508,8 @@ function generateMoonsForPlanet(
     const hasLava = biome === 'volcanic';
     const hasAtmo = isForced
       ? (forcedFirstMoon?.atmosphereDensity ?? 0.44) > 0.08
-      : moonClass === 'volcanic' || (moonRadius > 1450 && rng() < 0.45);
-    const atmoPressure = hasAtmo ? Number((0.12 + rng() * 0.45).toFixed(2)) : 0.01;
+      : moonClass === 'volcanic' || (moonRadius > 7250 && rng() < 0.45);
+    const atmoPressure = hasAtmo ? Number((0.12 + rng() * 0.45).toFixed(2)) : 0;
     const waterAvail = moonClass === 'ice-covered' || moonClass === 'frozen' ? 0.72 : 0.04;
     const climate = computePlanetaryClimate(
       parentOrbitDist,
@@ -525,7 +525,7 @@ function generateMoonsForPlanet(
 
     const gravity = isForced && forcedFirstMoon?.gravity
       ? forcedFirstMoon.gravity
-      : Math.round(clamp(9 + (moonRadius / 1800) * 11, 8, 22));
+      : Math.round(clamp(9 + (moonRadius / 9000) * 11, 8, 22));
     const escapeVel = Math.round(Math.sqrt(2 * gravity * moonRadius));
 
     const moonPos: [number, number, number] = [0, 0, 0];
@@ -548,7 +548,7 @@ function generateMoonsForPlanet(
       gravity,
       atmosphereRadius: isForced && forcedFirstMoon?.atmosphereRadius
         ? forcedFirstMoon.atmosphereRadius
-        : Math.round(moonRadius * (hasAtmo ? 1.16 : 1.04)),
+        : Math.round(moonRadius * (hasAtmo ? 1.16 : 1.0)),
       atmosphereColor: isForced && forcedFirstMoon?.atmosphereColor
         ? forcedFirstMoon.atmosphereColor
         : biome === 'volcanic'
@@ -560,7 +560,7 @@ function generateMoonsForPlanet(
         ? forcedFirstMoon.atmosphereDensity
         : hasAtmo
         ? 0.42
-        : 0.04,
+        : 0,
       hasOcean: false,
       oceanColor: '#000000',
       hasClouds: false,
@@ -609,6 +609,7 @@ function generateMoonsForPlanet(
       climate,
     };
 
+    moonConfig.atmosphereProfile = generatePlanetaryAtmosphereProfile(moonConfig);
     moons.push(moonConfig);
     prevApoapsis = semiMajorAxis * (1 + moonEcc);
   }
@@ -626,36 +627,36 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
   const rng = createSeededRandom(AURELIA_DEFAULT_SEED);
   // Central G2V star positioned along the inner-forge sunlit axis so all 6 primary planets
   // have strictly monotonic physical 3D distances & non-overlapping Mutual Hill Radius orbits!
-  const starPos: [number, number, number] = [-52000, 12500, -18000];
+  const starPos: [number, number, number] = [-520000, 125000, -180000];
   const star: StarSpec = {
     id: 'aurelia-sol',
     name: 'Aurelia Sol',
     spectralClass: 'G',
     massSolar: 1.04,
     luminositySolar: 1.12,
-    radius: 5800,
+    radius: 29000,
     temperatureK: 5840,
     color: '#fff4dc',
     coronaColor: '#ffbe66',
     position: starPos,
-    habitableZoneInner: 50000,
-    habitableZoneOuter: 76000,
-    frostLine: 79000,
+    habitableZoneInner: 500000,
+    habitableZoneOuter: 760000,
+    frostLine: 790000,
   };
 
   const starMu = SIM_STAR_MU_BASE * star.massSolar;
 
-  // Ordered radially outward from Aurelia Sol with non-overlapping Mutual Hill Radius spacing!
-  // 1. Pyros V (inner volcanic world, r = 45,232m, a = 47,117m < HZ inner 50,000m)
-  const pyrosPos: [number, number, number] = [-9400, 320, -8900];
-  const pyrosHill = computeHillRadius(47117, 0.04, 1.35 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // Ordered radially outward from Aurelia Sol with 5x planet radii & 10x orbital distances!
+  // 1. Pyros V (inner volcanic world, r = 452,320m, a = 471,170m < HZ inner 500,000m)
+  const pyrosPos: [number, number, number] = [-94000, 3200, -89000];
+  const pyrosHill = computeHillRadius(471170, 0.04, 1.35 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const pyrosOrbit = createAnchoredOrbit(
     pyrosPos,
     starPos,
     0.04,
     starMu,
     pyrosHill,
-    computeRocheLimit(3000, 5.75),
+    computeRocheLimit(15000, 5.75),
     false
   );
   const pyros: PlanetConfig = {
@@ -664,12 +665,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-forge',
     biome: 'volcanic',
     seed: 391847,
-    radius: 3000,
+    radius: 15000,
     terrainHeight: 285,
     position: [...pyrosPos],
     rotationSpeed: 0.0018,
     gravity: 35,
-    atmosphereRadius: 3680,
+    atmosphereRadius: 18400,
     atmosphereColor: '#ff6424',
     atmosphereDensity: 1.02,
     hasOcean: false,
@@ -695,7 +696,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 1.35,
       densityGcm3: 5.75,
       surfaceGravityMs2: 11.4,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 35 * 3000)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 35 * 15000)),
       rotationPeriodSec: 3490,
       axialTiltDeg: 8.0,
       atmosphericPressureAtm: 2.1,
@@ -709,16 +710,16 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     climate: computePlanetaryClimate(pyrosOrbit.semiMajorAxis, star.luminositySolar, 0.12, 2.1, false, false, 8, 0, 0.95),
   };
 
-  // 2. Aurelia Prime (habitable Earth-like frontier world right in the golden spawn view, r = 56,256m, a = 57,287m inside HZ)
-  const aureliaPos: [number, number, number] = [1950, -1050, -9600];
-  const aureliaHill = computeHillRadius(57287, 0.018, 1.18 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // 2. Aurelia Prime (habitable Earth-like frontier world, 5x radius = 21,000m, 10x distance a = 572,870m inside HZ)
+  const aureliaPos: [number, number, number] = [19500, -10500, -96000];
+  const aureliaHill = computeHillRadius(572870, 0.018, 1.18 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const aureliaOrbit = createAnchoredOrbit(
     aureliaPos,
     starPos,
     0.018,
     starMu,
     aureliaHill,
-    computeRocheLimit(4200, 5.51),
+    computeRocheLimit(21000, 5.51),
     false,
     '4:3'
   );
@@ -728,12 +729,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-core',
     biome: 'earth-like',
     seed: 104729,
-    radius: 4200,
+    radius: 21000,
     terrainHeight: 270,
     position: [...aureliaPos],
     rotationSpeed: 0.0014,
     gravity: 32,
-    atmosphereRadius: 5150,
+    atmosphereRadius: 23200,
     atmosphereColor: '#3cc8ff',
     atmosphereDensity: 1.28,
     hasOcean: true,
@@ -745,7 +746,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     ringOuterRadius: 0,
     ringColor: '#ffffff',
     description:
-      'Colossal oceanic frontier world with alpine mountain chains, temperate forests, deep animated seas, and a 950m Rayleigh atmosphere.',
+      'Colossal oceanic frontier world with alpine mountain chains, temperate forests, deep animated seas, and a multi-layer Rayleigh atmosphere.',
     planetClass: 'earth-like',
     isMoon: false,
     parentPlanetId: null,
@@ -759,7 +760,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 1.18,
       densityGcm3: 5.51,
       surfaceGravityMs2: 9.86,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 32 * 4200)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 32 * 21000)),
       rotationPeriodSec: 4480,
       axialTiltDeg: 23.5,
       atmosphericPressureAtm: 1.04,
@@ -773,16 +774,16 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     climate: computePlanetaryClimate(aureliaOrbit.semiMajorAxis, star.luminositySolar, 0.31, 1.04, false, false, 23.5, 0.72, 0),
   };
 
-  // 3. Kharis IV (ringed desert sandstone world, r = 66,526m, a = 70,175m)
-  const kharisPos: [number, number, number] = [13400, 920, -14200];
-  const kharisHill = computeHillRadius(70175, 0.052, 0.88 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // 3. Kharis IV (ringed desert sandstone world, 5x radius = 17,000m, 10x distance a = 701,750m)
+  const kharisPos: [number, number, number] = [134000, 9200, -142000];
+  const kharisHill = computeHillRadius(701750, 0.052, 0.88 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const kharisOrbit = createAnchoredOrbit(
     kharisPos,
     starPos,
     0.052,
     starMu,
     kharisHill,
-    computeRocheLimit(3400, 4.42),
+    computeRocheLimit(17000, 4.42),
     false
   );
   const kharis: PlanetConfig = {
@@ -791,12 +792,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-core',
     biome: 'desert',
     seed: 229401,
-    radius: 3400,
+    radius: 17000,
     terrainHeight: 295,
     position: [...kharisPos],
     rotationSpeed: 0.0012,
     gravity: 26,
-    atmosphereRadius: 4140,
+    atmosphereRadius: 20700,
     atmosphereColor: '#eb9652',
     atmosphereDensity: 0.88,
     hasOcean: false,
@@ -804,8 +805,8 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     hasClouds: true,
     cloudOpacity: 0.3,
     hasRings: true,
-    ringInnerRadius: 4650,
-    ringOuterRadius: 7450,
+    ringInnerRadius: 23250,
+    ringOuterRadius: 37250,
     ringColor: '#d9a46c',
     description:
       'Vast ochre sandstone canyon planet ringed by silicate ice bands and terraced highland mesas.',
@@ -822,7 +823,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 0.88,
       densityGcm3: 4.42,
       surfaceGravityMs2: 8.1,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 26 * 3400)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 26 * 17000)),
       rotationPeriodSec: 5230,
       axialTiltDeg: 19.5,
       atmosphericPressureAtm: 0.64,
@@ -836,16 +837,16 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     climate: computePlanetaryClimate(kharisOrbit.semiMajorAxis, star.luminositySolar, 0.27, 0.64, false, false, 19.5, 0.06, 0),
   };
 
-  // 4. Zephyria (colossal banded turquoise Gas Giant beyond the frost line, r = 83,187m, a = 86,294m)
-  const zephyriaPos: [number, number, number] = [28500, -1600, -33500];
-  const zephyriaHill = computeHillRadius(86294, 0.036, 185 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // 4. Zephyria (colossal banded turquoise Gas Giant beyond the frost line, 5x radius = 38,000m, 10x distance a = 862,940m)
+  const zephyriaPos: [number, number, number] = [285000, -16000, -335000];
+  const zephyriaHill = computeHillRadius(862940, 0.036, 185 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const zephyriaOrbit = createAnchoredOrbit(
     zephyriaPos,
     starPos,
     0.036,
     starMu,
     zephyriaHill,
-    computeRocheLimit(7600, 1.32),
+    computeRocheLimit(38000, 1.32),
     false,
     '3:2'
   );
@@ -855,12 +856,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-outer',
     biome: 'gas-giant',
     seed: 844991,
-    radius: 7600,
+    radius: 38000,
     terrainHeight: 0,
     position: [...zephyriaPos],
     rotationSpeed: 0.0009,
     gravity: 48,
-    atmosphereRadius: 9400,
+    atmosphereRadius: 47000,
     atmosphereColor: '#69c0d8',
     atmosphereDensity: 1.24,
     hasOcean: false,
@@ -868,8 +869,8 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     hasClouds: true,
     cloudOpacity: 0.56,
     hasRings: true,
-    ringInnerRadius: 10200,
-    ringOuterRadius: 16800,
+    ringInnerRadius: 51000,
+    ringOuterRadius: 84000,
     ringColor: '#b7cde0',
     description:
       'Colossal banded gas giant encircled by crystalline ice rings, deep jetstream storms, and a rich system of orbiting moons.',
@@ -886,7 +887,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 185,
       densityGcm3: 1.32,
       surfaceGravityMs2: 21.8,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 48 * 7600)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 48 * 38000)),
       rotationPeriodSec: 1850,
       axialTiltDeg: 25.2,
       atmosphericPressureAtm: 140,
@@ -900,16 +901,16 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     climate: computePlanetaryClimate(zephyriaOrbit.semiMajorAxis, star.luminositySolar, 0.44, 140, true, false, 25.2, 0, 0),
   };
 
-  // 5. Glaciem IX (cryogenic glacier world beyond Zephyria's Mutual Hill clearance, r = 102,248m, a = 107,066m)
-  const glaciemPos: [number, number, number] = [38500, 2400, 28500];
-  const glaciemHill = computeHillRadius(107066, 0.045, 1.05 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // 5. Glaciem IX (cryogenic glacier world, 5x radius = 17,750m, 10x distance a = 1,070,660m)
+  const glaciemPos: [number, number, number] = [385000, 24000, 285000];
+  const glaciemHill = computeHillRadius(1070660, 0.045, 1.05 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const glaciemOrbit = createAnchoredOrbit(
     glaciemPos,
     starPos,
     0.045,
     starMu,
     glaciemHill,
-    computeRocheLimit(3550, 2.85),
+    computeRocheLimit(17750, 2.85),
     false
   );
   const glaciem: PlanetConfig = {
@@ -918,12 +919,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-rim',
     biome: 'ice',
     seed: 517223,
-    radius: 3550,
+    radius: 17750,
     terrainHeight: 255,
     position: [...glaciemPos],
     rotationSpeed: 0.0011,
     gravity: 25,
-    atmosphereRadius: 4300,
+    atmosphereRadius: 21500,
     atmosphereColor: '#7be3ff',
     atmosphereDensity: 0.84,
     hasOcean: false,
@@ -949,7 +950,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 1.05,
       densityGcm3: 2.85,
       surfaceGravityMs2: 7.9,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 25 * 3550)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 25 * 17750)),
       rotationPeriodSec: 5710,
       axialTiltDeg: 29.8,
       atmosphericPressureAtm: 0.72,
@@ -963,16 +964,16 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     climate: computePlanetaryClimate(glaciemOrbit.semiMajorAxis, star.luminositySolar, 0.64, 0.72, false, false, 29.8, 0.88, 0),
   };
 
-  // 6. Borealis VIII — Outer Ice Giant (r = 124,995m, a = 128,596m; no solid terrain!)
-  const borealisPos: [number, number, number] = [64000, -2800, -62000];
-  const borealisHill = computeHillRadius(128596, 0.028, 17.5 * EARTH_MASS_IN_SOLAR, star.massSolar);
+  // 6. Borealis VIII — Outer Ice Giant (5x radius = 29,000m, 10x distance a = 1,285,960m; no solid terrain!)
+  const borealisPos: [number, number, number] = [640000, -28000, -620000];
+  const borealisHill = computeHillRadius(1285960, 0.028, 17.5 * EARTH_MASS_IN_SOLAR, star.massSolar);
   const borealisOrbit = createAnchoredOrbit(
     borealisPos,
     starPos,
     0.028,
     starMu,
     borealisHill,
-    computeRocheLimit(5800, 1.64),
+    computeRocheLimit(29000, 1.64),
     false,
     '2:1'
   );
@@ -982,12 +983,12 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     sectorId: 'sector-outer',
     biome: 'ice-giant',
     seed: 912341,
-    radius: 5800,
+    radius: 29000,
     terrainHeight: 0,
     position: [...borealisPos],
     rotationSpeed: 0.0012,
     gravity: 38,
-    atmosphereRadius: 7250,
+    atmosphereRadius: 36250,
     atmosphereColor: '#3a7bff',
     atmosphereDensity: 1.22,
     hasOcean: false,
@@ -995,8 +996,8 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
     hasClouds: true,
     cloudOpacity: 0.54,
     hasRings: true,
-    ringInnerRadius: 7900,
-    ringOuterRadius: 10800,
+    ringInnerRadius: 39500,
+    ringOuterRadius: 54000,
     ringColor: '#7eb2f0',
     description:
       'Deep cobalt methane ice giant swept by supersonic cirrus jetstreams and faint icy rings—no solid crust beneath its crushing atmosphere.',
@@ -1013,7 +1014,7 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       massEarth: 17.5,
       densityGcm3: 1.64,
       surfaceGravityMs2: 11.9,
-      escapeVelocityMs: Math.round(Math.sqrt(2 * 38 * 5800)),
+      escapeVelocityMs: Math.round(Math.sqrt(2 * 38 * 29000)),
       rotationPeriodSec: 2140,
       axialTiltDeg: 36.7,
       atmosphericPressureAtm: 92,
@@ -1028,21 +1029,21 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
   };
 
   // Real Moons orbiting parent planets outside Roche limits & inside stable Hill spheres!
-  // Preserve Ferron-7 as Aurelia Prime's iconic cratered iron moon!
+  // Preserve Ferron-7 as Aurelia Prime's iconic cratered airless iron moon (5x radius = 8,750m, true vacuum world)!
   const aureliaMoons = generateMoonsForPlanet(aurelia, star, rng, 1, {
     id: 'ferron-7',
     name: 'Ferron-7',
     biome: 'rocky',
     planetClass: 'rocky',
     seed: 682119,
-    radius: 1750,
+    radius: 8750,
     terrainHeight: 195,
     gravity: 17,
-    atmosphereRadius: 2040,
-    atmosphereColor: '#8d9cb5',
-    atmosphereDensity: 0.34,
+    atmosphereRadius: 8750,
+    atmosphereColor: '#000000',
+    atmosphereDensity: 0,
     description:
-      'Heavy iron-rich cratered moon orbiting Aurelia Prime outside its Roche limit—ideal for low-gravity slingshots and canyon runs.',
+      'Airless iron-rich cratered moon orbiting Aurelia Prime outside its Roche limit—zero atmospheric drag for pure Newtonian low-gravity slingshots.',
   });
 
   // 2 moons orbiting Zephyria outside its outer ring boundary (16,800m * 1.18 = 19,824m)
@@ -1101,6 +1102,18 @@ function generateFlagshipAureliaSystem(): PlanetarySystemConfig {
       if (parent) {
         solveKeplerPosition(m.orbital, parent.position, 0, m.position);
       }
+    }
+  }
+
+  // Attach deterministic planet-specific atmospheric profiles to every body in the flagship system
+  for (const body of allBodies) {
+    body.atmosphereProfile = generatePlanetaryAtmosphereProfile(body);
+    if (!body.atmosphereProfile.hasAtmosphere) {
+      body.hasClouds = false;
+      body.cloudOpacity = 0;
+    } else if (body.atmosphereProfile.cloudLayers.length > 0 && !body.hasClouds) {
+      body.hasClouds = true;
+      body.cloudOpacity = Math.max(body.cloudOpacity, 0.42);
     }
   }
 
@@ -1172,15 +1185,15 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
   const habitableZoneOuter = Math.round(hzCenter * 1.38);
   const frostLine = Math.round(Math.max(habitableZoneOuter * 1.25, SIM_AU_METERS * 1.65 * Math.sqrt(luminositySolar)));
 
-  // Place central star along sun vector so planets orbit within navigable open-world coordinates
-  const starPos: [number, number, number] = [-42000, 11000, 34000];
+  // Place central star along sun vector so planets orbit within navigable 10x open-world coordinates
+  const starPos: [number, number, number] = [-420000, 110000, 340000];
   const star: StarSpec = {
     id: `star-${normalizedSeed}`,
     name: starName,
     spectralClass,
     massSolar,
     luminositySolar,
-    radius: Math.round(4600 + massSolar * 1600),
+    radius: Math.round((4600 + massSolar * 1600) * 5),
     temperatureK: tempK,
     color,
     coronaColor,
@@ -1216,7 +1229,7 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
   let prevSemiMajor = Math.max(star.radius * 3.8, habitableZoneInner * (architecture === 'compact-inner' ? 0.52 : 0.62));
   let prevApoapsis = prevSemiMajor;
   let prevMassEarth = 0.6;
-  let prevOuterBound = 3000;
+  let prevOuterBound = 15000;
 
   for (let i = 0; i < planetCount; i++) {
     const ecc = Number((0.012 + rng() * (architecture === 'resonant-chain' ? 0.032 : 0.075)).toFixed(3));
@@ -1268,12 +1281,12 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
 
     const radius =
       planetClass === 'gas-giant'
-        ? Math.round(6400 + rng() * 1800)
+        ? Math.round((6400 + rng() * 1800) * 5)
         : planetClass === 'ice-giant'
-        ? Math.round(4900 + rng() * 1350)
+        ? Math.round((4900 + rng() * 1350) * 5)
         : planetClass === 'super-earth'
-        ? Math.round(4200 + rng() * 850)
-        : Math.round(2550 + rng() * 1450);
+        ? Math.round((4200 + rng() * 850) * 5)
+        : Math.round((2550 + rng() * 1450) * 5);
 
     const hasRings =
       planetClass === 'gas-giant'
@@ -1304,7 +1317,7 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
       const mutHill = computeMutualHillRadius(prevSemiMajor, prevMassEarth, candidateA, massEarth, star.massSolar);
       const minGap = Math.max(
         kStability * mutHill,
-        (prevOuterBound + outerBound) * 1.85 + 6500
+        (prevOuterBound + outerBound) * 2.25 + 65000
       );
       const requiredPeriapsis = prevApoapsis + minGap;
       const minSafeA = requiredPeriapsis / Math.max(0.65, 1 - ecc);
@@ -1367,7 +1380,7 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
     const atmoPressure = isGasOrIceGiant
       ? Math.round(80 + rng() * 140)
       : planetClass === 'barren'
-      ? Number((0.02 + rng() * 0.06).toFixed(2))
+      ? 0
       : planetClass === 'super-earth'
       ? Number((1.3 + rng() * 1.4).toFixed(2))
       : planetClass === 'volcanic'
@@ -1439,7 +1452,7 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
     const atmoDensity = isGasOrIceGiant
       ? 1.24
       : planetClass === 'barren'
-      ? 0.14
+      ? 0
       : clamp(0.45 + Math.log1p(atmoPressure) * 0.65, 0.25, 1.32);
 
     const pos: [number, number, number] = [0, 0, 0];
@@ -1511,6 +1524,15 @@ export function generatePlanetarySystem(seed: number): PlanetarySystemConfig {
       },
       climate,
     };
+
+    planet.atmosphereProfile = generatePlanetaryAtmosphereProfile(planet);
+    if (!planet.atmosphereProfile.hasAtmosphere) {
+      planet.hasClouds = false;
+      planet.cloudOpacity = 0;
+    } else if (planet.atmosphereProfile.cloudLayers.length > 0 && !planet.hasClouds) {
+      planet.hasClouds = true;
+      planet.cloudOpacity = Math.max(planet.cloudOpacity, 0.38);
+    }
 
     primaryPlanets.push(planet);
     allBodies.push(planet);

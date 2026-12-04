@@ -25,6 +25,10 @@ export interface AirframeAeroProfile {
   stallAngleRad: number;
   /** Aerodynamic weathervane pitch/yaw restoring stability torque coefficient */
   weathervaneStability: number;
+  /** Ship-class aerodynamic lift authority (blunt heavy hulls produce far less lift than delta lifting bodies) */
+  liftAuthorityFactor: number;
+  /** Center of Pressure longitudinal offset behind Center of Mass (meters, positive = statically stable) */
+  centerOfPressureOffsetZ: number;
   /** De Laval nozzle exit-to-throat expansion ratio (epsilon = A_e / A_t) */
   nozzleExpansionRatio: number;
   /** Vacuum Specific Impulse Isp_vac (seconds) */
@@ -51,6 +55,8 @@ export const AIRFRAME_AERO_PROFILES: Record<ShipId, AirframeAeroProfile> = {
     maxLiftCoeff: 1.38,
     stallAngleRad: 0.48, // ~27.5 deg delta-wing vortex lift
     weathervaneStability: 1.25,
+    liftAuthorityFactor: 1.0,
+    centerOfPressureOffsetZ: 1.15,
     nozzleExpansionRatio: 22.0,
     ispVacuumSec: 465,
     ispSeaLevelSec: 382,
@@ -71,6 +77,8 @@ export const AIRFRAME_AERO_PROFILES: Record<ShipId, AirframeAeroProfile> = {
     maxLiftCoeff: 1.44,
     stallAngleRad: 0.45,
     weathervaneStability: 1.45,
+    liftAuthorityFactor: 0.96,
+    centerOfPressureOffsetZ: 1.35,
     nozzleExpansionRatio: 28.0,
     ispVacuumSec: 490,
     ispSeaLevelSec: 395,
@@ -91,6 +99,8 @@ export const AIRFRAME_AERO_PROFILES: Record<ShipId, AirframeAeroProfile> = {
     maxLiftCoeff: 1.12,
     stallAngleRad: 0.42,
     weathervaneStability: 0.95,
+    liftAuthorityFactor: 0.58, // heavy armored gunship — blunt hull relies more on thrust than wing lift
+    centerOfPressureOffsetZ: 0.82,
     nozzleExpansionRatio: 18.0,
     ispVacuumSec: 440,
     ispSeaLevelSec: 375,
@@ -111,6 +121,8 @@ export const AIRFRAME_AERO_PROFILES: Record<ShipId, AirframeAeroProfile> = {
     maxLiftCoeff: 1.52,
     stallAngleRad: 0.52, // strong chine vortex lift at high AoA
     weathervaneStability: 1.35,
+    liftAuthorityFactor: 1.18, // full-span stealth lifting-body wing
+    centerOfPressureOffsetZ: 1.28,
     nozzleExpansionRatio: 25.0,
     ispVacuumSec: 480,
     ispSeaLevelSec: 390,
@@ -228,19 +240,19 @@ export function stepThrusterGasDynamics(input: ThrusterSimulationInput): Thruste
       const positiveCommand = Math.max(0, input.commandThrottle);
       targetMainThrottle = Math.max(positiveCommand, nextCruiseSlider);
       if (input.isBoosting) {
-        targetMainThrottle = Math.max(targetMainThrottle, 1.0) * 1.48;
+        targetMainThrottle = Math.max(targetMainThrottle, 1.0) * 1.68;
       }
       targetRetroThrottle = 0;
     }
   }
 
   // 4. Turbine & Plasma Valve Spool Dynamics
-  // When Brake is pressed, fuel valve shuts immediately (fast cutoff lambda = 32)
+  // When Brake is pressed, fuel valve shuts immediately (fast cutoff lambda = 34)
   const mainSpoolLambda = input.brakeHeld
     ? 34.0
     : targetMainThrottle > input.currentMainSpool
-    ? 16.0
-    : 12.0;
+    ? 22.0
+    : 14.0;
   const mainAlpha = 1 - Math.exp(-mainSpoolLambda * dt);
   let mainSpool = input.currentMainSpool + (targetMainThrottle - input.currentMainSpool) * mainAlpha;
   if (input.brakeHeld && mainSpool < 0.03) {
@@ -342,6 +354,10 @@ export interface AerodynamicsSimulationInput {
   ambientTempK?: number;
   /** Optional specific gas constant ratio (R_spec / R_Earth): >1 for H2/He giants, <1 for heavy CO2/SO2 */
   gasSpecificConstantRatio?: number;
+  /** Optional physical air density rho in kg/m^3 (defaults to atmosphereFactor * 1.225 kg/m^3) */
+  airDensityKgM3?: number;
+  /** Optional gas adiabatic index gamma = Cp/Cv (defaults to 1.40) */
+  adiabaticGamma?: number;
 }
 
 export interface StructuralThermalDistribution {
@@ -353,6 +369,14 @@ export interface StructuralThermalDistribution {
   wingLeadingEdgeHeat: number;
   /** Ventral heat-shield belly intensity (increases with positive Angle of Attack alpha) (0..1.35) */
   ventralBellyHeat: number;
+  /** Dorsal upper fuselage heat intensity (rises during negative AoA inverted dives) (0..1.35) */
+  dorsalTopHeat?: number;
+  /** Port wing/flank heat intensity (rises with port sideslip) (0..1.35) */
+  portFlankHeat?: number;
+  /** Starboard wing/flank heat intensity (rises with starboard sideslip) (0..1.35) */
+  starboardFlankHeat?: number;
+  /** Unit vector in ship local body frame (+X right, +Y up, -Z forward) pointing into oncoming airflow */
+  airflowDirBody?: { x: number; y: number; z: number };
   /** Convective stagnation heat flux in MW/m^2 (Sutton-Graves correlation) */
   heatFluxMwPerM2: number;
 }
@@ -362,8 +386,10 @@ export interface AerodynamicsSimulationResult {
   aoaRad: number;
   /** Sideslip angle beta in radians (positive = airflow from starboard) */
   sideslipRad: number;
-  /** Dynamic pressure q_bar = 0.5 * rho * v_rel^2 */
+  /** Dynamic pressure q_bar = 0.5 * atmo * v_rel^2 (simulation normalized) */
   dynamicPressure: number;
+  /** True physical dynamic pressure q = 0.5 * rho_kg_m3 * v_rel^2 in kiloPascals (kPa) */
+  dynamicPressureKpa: number;
   /** Local acoustic speed of sound a = sqrt(gamma * R_spec * T) in simulation m/s */
   speedOfSoundMs: number;
   /** True Mach number M = v_air / a(T) in planetary atmosphere */
@@ -384,6 +410,10 @@ export interface AerodynamicsSimulationResult {
   netAeroForce: { x: number; y: number; z: number };
   /** Body-frame aerodynamic stability restoring angular velocity tendency (pitch, yaw, roll) */
   weathervaneAngularAccel: { pitch: number; yaw: number; roll: number };
+  /** Physical aerodynamic torque from Center-of-Pressure offset r_cp x F_aero in body frame */
+  aeroTorqueBody: { x: number; y: number; z: number };
+  /** Unit vector in ship local body frame (+X right, +Y up, -Z forward) pointing into oncoming airflow */
+  airflowDirBody: { x: number; y: number; z: number };
   /** Updated normalized HUD reentry heat (0..100) */
   reentryHeat: number;
   /** Per-structure thermal heating breakdown for 3D shader & mesh conformity */
@@ -409,8 +439,9 @@ export function stepAirframeAerodynamics(
 
   const tempK = Math.max(45, input.ambientTempK ?? 288);
   const gasRatio = Math.max(0.45, Math.min(2.6, input.gasSpecificConstantRatio ?? 1.0));
+  const gammaRatio = Math.max(0.85, Math.min(1.15, (input.adiabaticGamma ?? 1.4) / 1.4));
   // Speed of sound a = sqrt(gamma * R_spec * T), anchored at 110.0 m/s at 288K Earth N2/O2 reference
-  const speedOfSoundMs = 110.0 * Math.sqrt((tempK / 288.0) * gasRatio);
+  const speedOfSoundMs = 110.0 * Math.sqrt((tempK / 288.0) * gasRatio * gammaRatio);
 
   const vx = input.relativeVelocity.x;
   const vy = input.relativeVelocity.y;
@@ -421,10 +452,12 @@ export function stepAirframeAerodynamics(
     // Vacuum or stationary: cool down residual reentry heat
     const cooledHeat = Math.max(0, input.currentReentryHeat - dt * 26);
     const normCool = cooledHeat / 100;
+    const defaultFlowBody = { x: 0, y: 0, z: -1 };
     return {
       aoaRad: 0,
       sideslipRad: 0,
       dynamicPressure: 0,
+      dynamicPressureKpa: 0,
       speedOfSoundMs,
       machNumber: 0,
       liftCoeff: 0,
@@ -435,12 +468,18 @@ export function stepAirframeAerodynamics(
       dragForce: { x: 0, y: 0, z: 0 },
       netAeroForce: { x: 0, y: 0, z: 0 },
       weathervaneAngularAccel: { pitch: 0, yaw: 0, roll: 0 },
+      aeroTorqueBody: { x: 0, y: 0, z: 0 },
+      airflowDirBody: defaultFlowBody,
       reentryHeat: cooledHeat,
       structuralHeat: {
         overallIntensity: normCool,
         noseStagnationHeat: normCool * profile.thermalZoneWeights.nose,
         wingLeadingEdgeHeat: normCool * profile.thermalZoneWeights.wingLeadingEdge,
         ventralBellyHeat: normCool * profile.thermalZoneWeights.ventralBelly,
+        dorsalTopHeat: normCool * 0.25,
+        portFlankHeat: normCool * 0.35,
+        starboardFlankHeat: normCool * 0.35,
+        airflowDirBody: defaultFlowBody,
         heatFluxMwPerM2: 0,
       },
     };
@@ -459,6 +498,18 @@ export function stepAirframeAerodynamics(
   // 2. Dynamic Pressure & True Mach Number M = v_air / a(T)
   const machNumber = airspeed / Math.max(25.0, speedOfSoundMs);
   const dynamicPressure = 0.5 * atmo * airspeed * airspeed;
+  const physicalDensityKgM3 = input.airDensityKgM3 ?? atmo * 1.225;
+  const dynamicPressureKpa = Number(((0.5 * physicalDensityKgM3 * airspeed * airspeed) / 1000).toFixed(2));
+
+  // Unit vector in ship local body coordinates (+X right, +Y up, -Z forward) pointing into the oncoming airflow!
+  // When flying straight nose-first (vFwd > 0, vRight = 0, vUp = 0), airflowDirBody = (0, 0, -1).
+  // When pitched nose UP (+AoA, vUp < 0), airflow strikes ventral belly (-Y) & nose (-Z), so airflowDirBody.y < 0!
+  const invAir = 1 / airspeed;
+  const airflowDirBody = {
+    x: vRight * invAir,
+    y: vUp * invAir,
+    z: -vFwd * invAir,
+  };
 
   // 3. Finite-Wing Lift Coefficient C_L(alpha) with swept-delta vortex lift & Prandtl-Glauert compressibility
   const ar = profile.aspectRatio;
@@ -578,8 +629,13 @@ export function stepAirframeAerodynamics(
   const verticalSinkDamp =
     vUp < 0 ? -atmo * vUp * input.shipMass * 0.95 * forwardAlign * forwardAlign : 0;
   const liftMag =
-    dynamicPressure * profile.planformArea * 0.55 * camberedLiftCoeff * forwardAlign +
-    verticalSinkDamp;
+    dynamicPressure *
+      profile.planformArea *
+      0.55 *
+      profile.liftAuthorityFactor *
+      camberedLiftCoeff *
+      forwardAlign +
+    verticalSinkDamp * profile.liftAuthorityFactor;
 
   const liftForce = {
     x: liftDirX * liftMag,
@@ -614,27 +670,39 @@ export function stepAirframeAerodynamics(
     z: sideDirZ * sideMag,
   };
 
-  // 6. Aerodynamic Weathervane Stability Restoring Torque (aligns nose smoothly into atmospheric airflow)
+  // 6. Aerodynamic Center-of-Pressure Stability Torque (tau = r_cp x F_aero) & Weathervane Alignment
+  //    Center of pressure sits `centerOfPressureOffsetZ` behind CoM along +Z in ship local frame.
   const qNorm = Math.min(1.0, dynamicPressure / (260 * Math.max(8, input.shipMass)));
-  const stabilityRate = profile.weathervaneStability * qNorm;
+  const cpLever = profile.centerOfPressureOffsetZ;
+  const stabilityRate = profile.weathervaneStability * qNorm * (0.7 + 0.28 * cpLever);
   const weathervaneAngularAccel = {
     pitch: -aoaRad * stabilityRate * 0.9,
     yaw: -sideslipRad * stabilityRate * 1.75,
     roll: -sideslipRad * stabilityRate * 0.55, // dihedral roll coupling
   };
+  const aeroTorqueBody = {
+    x: weathervaneAngularAccel.pitch * input.shipMass * cpLever,
+    y: weathervaneAngularAccel.yaw * input.shipMass * cpLever,
+    z: weathervaneAngularAccel.roll * input.shipMass * cpLever,
+  };
 
   // 7. Sutton-Graves Convective Stagnation Heating Correlation:
   //    q_dot_s = K * sqrt(rho / R_n) * V^3
+  //    Modulated by ambient temperature & gas chemistry so CO2/dense atmospheres heat faster than thin cold ones.
   const rhoNormalized = Math.min(2.5, atmo);
   const invSqrtRn = 1 / Math.sqrt(Math.max(0.18, profile.noseRadiusM));
-  // Speed normalized above atmospheric entry onset (115 m/s)
   const entrySpeedExcess = Math.max(0, airspeed - 115);
   const vCubedNorm = Math.pow(entrySpeedExcess / 235, 3);
-  const heatFluxMwPerM2 = 1.74 * Math.sqrt(rhoNormalized) * invSqrtRn * vCubedNorm;
+  const ambientTempHeatBias = Math.max(0.85, Math.min(1.38, Math.pow(tempK / 288, 0.25)));
+  const heatFluxMwPerM2 = 1.74 * Math.sqrt(rhoNormalized) * invSqrtRn * vCubedNorm * ambientTempHeatBias;
 
   const targetHeatPct = Math.min(
     100,
-    Math.sqrt(rhoNormalized) * invSqrtRn * Math.pow(entrySpeedExcess / 195, 2.25) * 72
+    Math.sqrt(rhoNormalized) *
+      invSqrtRn *
+      Math.pow(entrySpeedExcess / 195, 2.25) *
+      72 *
+      ambientTempHeatBias
   );
   const heatResponseRate = targetHeatPct > input.currentReentryHeat ? 5.2 : 2.6;
   const reentryHeat = Math.max(
@@ -646,29 +714,52 @@ export function stepAirframeAerodynamics(
     )
   );
 
-  // 8. Structure-Specific Thermal Distribution (modulated by Angle of Attack alpha & sweep angle)
+  // 8. Orientation-Aware 6-Surface Thermal Distribution from Actual Airflow Vector in Ship Body Frame
   const normHeat = reentryHeat / 100;
-  // Positive AoA exposes the ventral heat shield belly more and shifts stagnation point slightly downward
+  const noseIncidence = Math.max(0, -airflowDirBody.z); // 1 when nose-first
+  const ventralIncidence = Math.max(0, -airflowDirBody.y); // >0 when positive AoA exposes belly
+  const dorsalIncidence = Math.max(0, airflowDirBody.y); // >0 when negative AoA exposes top
+  const starboardIncidence = Math.max(0, airflowDirBody.x);
+  const portIncidence = Math.max(0, -airflowDirBody.x);
+
   const positiveAoaFactor = Math.max(0, Math.min(0.65, aoaRad));
   const noseStagnationHeat = Math.min(
     1.35,
-    normHeat * profile.thermalZoneWeights.nose * (1.05 - positiveAoaFactor * 0.22)
+    normHeat *
+      profile.thermalZoneWeights.nose *
+      (0.35 + 0.72 * noseIncidence) *
+      (1.05 - positiveAoaFactor * 0.18)
   );
   const wingLeadingEdgeHeat = Math.min(
     1.35,
     normHeat *
       profile.thermalZoneWeights.wingLeadingEdge *
-      (0.92 + Math.abs(aoaRad) * 0.35 + Math.abs(sideslipRad) * 0.25)
+      (0.42 + 0.58 * noseIncidence + Math.abs(aoaRad) * 0.35 + Math.abs(sideslipRad) * 0.28)
   );
   const ventralBellyHeat = Math.min(
     1.35,
-    normHeat * profile.thermalZoneWeights.ventralBelly * (0.75 + positiveAoaFactor * 0.85)
+    normHeat *
+      profile.thermalZoneWeights.ventralBelly *
+      (0.55 + ventralIncidence * 0.95 + positiveAoaFactor * 0.65)
+  );
+  const dorsalTopHeat = Math.min(
+    1.35,
+    normHeat * (0.18 + dorsalIncidence * 1.05)
+  );
+  const portFlankHeat = Math.min(
+    1.35,
+    normHeat * (0.25 + portIncidence * 0.95)
+  );
+  const starboardFlankHeat = Math.min(
+    1.35,
+    normHeat * (0.25 + starboardIncidence * 0.95)
   );
 
   return {
     aoaRad,
     sideslipRad,
     dynamicPressure,
+    dynamicPressureKpa,
     speedOfSoundMs,
     machNumber,
     liftCoeff,
@@ -683,12 +774,18 @@ export function stepAirframeAerodynamics(
       z: dragForce.z + liftForce.z + sideForce.z,
     },
     weathervaneAngularAccel,
+    aeroTorqueBody,
+    airflowDirBody,
     reentryHeat,
     structuralHeat: {
       overallIntensity: normHeat,
       noseStagnationHeat,
       wingLeadingEdgeHeat,
       ventralBellyHeat,
+      dorsalTopHeat,
+      portFlankHeat,
+      starboardFlankHeat,
+      airflowDirBody,
       heatFluxMwPerM2,
     },
   };

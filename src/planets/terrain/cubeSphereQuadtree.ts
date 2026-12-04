@@ -115,6 +115,8 @@ export function faceUvToUnitSphere(
   return cubePointToUnitSphere(cx, cy, cz);
 }
 
+let _scratchUnitNormals = new Float32Array(0);
+
 /**
  * Generates a single stitched cube-sphere terrain patch with downward edge skirts
  * using a shared precomputed Uint16 index buffer and zero-GC biome palette lookups.
@@ -138,7 +140,10 @@ export function buildCubeSpherePatchGeometry(
   const colors = new Float32Array(totalVerts * 3);
   const uvs = new Float32Array(totalVerts * 2);
 
-  const unitNormals = new Float32Array(mainCount * 3);
+  if (_scratchUnitNormals.length < mainCount * 3) {
+    _scratchUnitNormals = new Float32Array(mainCount * 3);
+  }
+  const unitNormals = _scratchUnitNormals;
   const skirtDepth = Math.max(4, (planet.radius * 0.032) / Math.pow(1.75, depth));
 
   for (let iy = 0; iy < vertsPerSide; iy++) {
@@ -188,41 +193,31 @@ export function buildCubeSpherePatchGeometry(
   }
 
   let skirtCursor = mainCount;
-  const fillSkirtVertices = (borderIndices: number[]) => {
-    for (let i = 0; i < borderIndices.length; i++) {
-      const src = borderIndices[i];
-      const dst = skirtCursor++;
-      const nx = unitNormals[src * 3];
-      const ny = unitNormals[src * 3 + 1];
-      const nz = unitNormals[src * 3 + 2];
-      positions[dst * 3] = positions[src * 3] - nx * skirtDepth;
-      positions[dst * 3 + 1] = positions[src * 3 + 1] - ny * skirtDepth;
-      positions[dst * 3 + 2] = positions[src * 3 + 2] - nz * skirtDepth;
+  const writeSkirtVertex = (src: number) => {
+    const dst = skirtCursor++;
+    const nx = unitNormals[src * 3];
+    const ny = unitNormals[src * 3 + 1];
+    const nz = unitNormals[src * 3 + 2];
+    positions[dst * 3] = positions[src * 3] - nx * skirtDepth;
+    positions[dst * 3 + 1] = positions[src * 3 + 1] - ny * skirtDepth;
+    positions[dst * 3 + 2] = positions[src * 3 + 2] - nz * skirtDepth;
 
-      colors[dst * 3] = colors[src * 3] * 0.85;
-      colors[dst * 3 + 1] = colors[src * 3 + 1] * 0.85;
-      colors[dst * 3 + 2] = colors[src * 3 + 2] * 0.85;
+    colors[dst * 3] = colors[src * 3] * 0.85;
+    colors[dst * 3 + 1] = colors[src * 3 + 1] * 0.85;
+    colors[dst * 3 + 2] = colors[src * 3 + 2] * 0.85;
 
-      uvs[dst * 2] = uvs[src * 2];
-      uvs[dst * 2 + 1] = uvs[src * 2 + 1];
-    }
+    uvs[dst * 2] = uvs[src * 2];
+    uvs[dst * 2 + 1] = uvs[src * 2 + 1];
   };
 
-  const bottomEdge: number[] = [];
-  const topEdge: number[] = [];
-  const leftEdge: number[] = [];
-  const rightEdge: number[] = [];
-  for (let i = 0; i < vertsPerSide; i++) {
-    bottomEdge.push(i);
-    topEdge.push(resolution * vertsPerSide + i);
-    leftEdge.push(i * vertsPerSide);
-    rightEdge.push(i * vertsPerSide + resolution);
-  }
-
-  fillSkirtVertices(bottomEdge);
-  fillSkirtVertices(topEdge);
-  fillSkirtVertices(leftEdge);
-  fillSkirtVertices(rightEdge);
+  // Bottom edge
+  for (let i = 0; i < vertsPerSide; i++) writeSkirtVertex(i);
+  // Top edge
+  for (let i = 0; i < vertsPerSide; i++) writeSkirtVertex(resolution * vertsPerSide + i);
+  // Left edge
+  for (let i = 0; i < vertsPerSide; i++) writeSkirtVertex(i * vertsPerSide);
+  // Right edge
+  for (let i = 0; i < vertsPerSide; i++) writeSkirtVertex(i * vertsPerSide + resolution);
 
   const geom = new THREE.BufferGeometry();
   geom.setAttribute('position', new THREE.BufferAttribute(positions, 3));
@@ -373,7 +368,7 @@ export class CubeSpherePlanetTerrain {
     private readonly material: THREE.Material,
     quality: QualityLevel
   ) {
-    this.maxDepth = planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 5 : quality === 'MEDIUM' ? 3 : 2;
+    this.maxDepth = planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 6 : quality === 'MEDIUM' ? 4 : 3;
     this.patchResolution = planet.biome === 'gas-giant' ? 18 : quality === 'HIGH' ? 20 : quality === 'MEDIUM' ? 15 : 10;
 
     for (const face of CUBE_FACE_BASES) {
@@ -384,7 +379,7 @@ export class CubeSpherePlanetTerrain {
   }
 
   public setQuality(quality: QualityLevel) {
-    const nextDepth = this.planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 5 : quality === 'MEDIUM' ? 3 : 2;
+    const nextDepth = this.planet.biome === 'gas-giant' ? 1 : quality === 'HIGH' ? 6 : quality === 'MEDIUM' ? 4 : 3;
     const nextRes = this.planet.biome === 'gas-giant' ? 18 : quality === 'HIGH' ? 20 : quality === 'MEDIUM' ? 15 : 10;
     if (nextDepth === this.maxDepth && nextRes === this.patchResolution) return;
     this.maxDepth = nextDepth;
@@ -417,6 +412,10 @@ export class CubeSpherePlanetTerrain {
     const mesh = new THREE.Mesh(geom, this.material);
     mesh.receiveShadow = true;
     mesh.castShadow = false;
+    // Terrain patch vertices are already generated in planet-local coordinates —
+    // freezing local matrixAutoUpdate eliminates per-frame TRS matrix recomputation across all active patches!
+    mesh.matrixAutoUpdate = false;
+    mesh.updateMatrix();
     node.mesh = mesh;
     this.group.add(mesh);
   }

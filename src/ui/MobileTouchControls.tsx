@@ -3,13 +3,13 @@ import type { TouchInputState } from '../engine/astrionEngine';
 
 interface MobileTouchControlsProps {
   touchInput: TouchInputState;
-  autoLevel: boolean;
+  isShipDamaged: boolean;
   isBoosting: boolean;
   weaponHeat: number;
   surfaceWarning: boolean;
   hullPct: number;
   targetThrottle: number;
-  onToggleAutoLevel: () => void;
+  onOpenRepair: () => void;
 }
 
 /**
@@ -25,13 +25,13 @@ function shapeAnalogAxis(raw: number, deadzone = 0.08): number {
 
 export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
   touchInput,
-  autoLevel,
+  isShipDamaged,
   isBoosting,
   weaponHeat,
   surfaceWarning,
   hullPct,
   targetThrottle,
-  onToggleAutoLevel,
+  onOpenRepair,
 }) => {
   const [steerKnob, setSteerKnob] = useState({ x: 0, y: 0 });
   const [steerBaseOffset, setSteerBaseOffset] = useState({ x: 0, y: 0 });
@@ -306,52 +306,64 @@ export const MobileTouchControls: React.FC<MobileTouchControlsProps> = ({
             </div>
           </div>
 
-          {/* PRESERVED HEXAGONAL AUTO-LEVEL (LVL) INDICATOR */}
+          {/* HEXAGONAL REPAIR BAY BUTTON (Turns Danger Red when Ship is Damaged) */}
           <button
             type="button"
             tabIndex={-1}
+            data-testid="hud-repair-btn"
+            data-damaged={isShipDamaged ? 'true' : 'false'}
             onClick={(e) => {
               e.currentTarget.blur();
-              onToggleAutoLevel();
+              onOpenRepair();
             }}
-            title="Toggle Auto-Level Assist (L)"
-            aria-label={autoLevel ? 'Disable Auto-Level' : 'Enable Auto-Level'}
-            className="sci-btn relative z-20 flex h-[52px] w-[48px] cursor-pointer flex-col items-center justify-center sm:h-[64px] sm:w-[58px]"
+            title={isShipDamaged ? 'Ship Damaged — Open Repair Bay' : 'Open Repair Bay'}
+            aria-label={isShipDamaged ? 'Ship Damaged, Open Repair Screen' : 'Open Repair Screen'}
+            className={`sci-btn relative z-20 flex h-[52px] w-[48px] cursor-pointer flex-col items-center justify-center sm:h-[64px] sm:w-[58px] ${
+              isShipDamaged ? 'animate-critical-pulse' : ''
+            }`}
           >
             <svg
               viewBox="0 0 56 64"
               className={`pointer-events-none absolute inset-0 h-full w-full ${
-                autoLevel ? 'sci-glow-strong' : 'sci-glow'
+                isShipDamaged ? 'sci-glow-red' : 'sci-glow'
               }`}
               aria-hidden="true"
             >
               <polygon
                 points="28,2 54,16 54,48 28,62 2,48 2,16"
-                fill={autoLevel ? 'rgba(0, 148, 210, 0.28)' : 'rgba(4, 15, 30, 0.78)'}
-                stroke={autoLevel ? '#22f088' : '#00e5ff'}
-                strokeWidth="2.2"
+                fill={isShipDamaged ? 'rgba(135, 12, 34, 0.88)' : 'rgba(4, 15, 30, 0.78)'}
+                stroke={isShipDamaged ? '#ff2e55' : '#00e5ff'}
+                strokeWidth={isShipDamaged ? '2.6' : '2.2'}
                 strokeLinejoin="round"
               />
               <polygon
                 points="28,6 50,18 50,46 28,58 6,46 6,18"
                 fill="none"
-                stroke="#00e5ff"
-                strokeOpacity="0.25"
+                stroke={isShipDamaged ? '#ff708c' : '#00e5ff'}
+                strokeOpacity={isShipDamaged ? '0.45' : '0.25'}
                 strokeWidth="0.9"
               />
             </svg>
             <span className="relative z-10 flex flex-col items-center justify-center gap-0.5">
-              <svg width="18" height="15" viewBox="0 0 20 16" fill="#ffffff" className="sm:h-[18px] sm:w-[22px]">
-                <rect x="2" y="9" width="3.8" height="6" rx="0.6" />
-                <rect x="8.1" y="5" width="3.8" height="10" rx="0.6" />
-                <rect x="14.2" y="1" width="3.8" height="14" rx="0.6" />
+              <svg
+                width="16"
+                height="16"
+                viewBox="0 0 24 24"
+                fill="none"
+                stroke={isShipDamaged ? '#ffd4dc' : '#ffffff'}
+                strokeWidth="2.2"
+                strokeLinecap="round"
+                strokeLinejoin="round"
+                className="sm:h-[19px] sm:w-[19px]"
+              >
+                <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
               </svg>
               <span
-                className={`font-display text-[9px] font-extrabold tracking-[0.12em] uppercase sm:text-[10px] ${
-                  autoLevel ? 'text-[#74ffaa]' : 'text-white'
+                className={`font-display text-[8px] font-extrabold tracking-[0.08em] uppercase sm:text-[9px] ${
+                  isShipDamaged ? 'text-[#ffd4dc]' : 'text-white'
                 }`}
               >
-                LVL
+                REPAIR
               </span>
             </span>
           </button>

@@ -11,6 +11,8 @@ import {
 } from '../geometry/geometryBuilders';
 import { createShipMaterials, type ShipMaterialSet } from '../materials/shipMaterials';
 
+import type { ShipDamageState } from '../../../shared/physics/shipDamageSystem';
+
 export interface ThrusterTelemetryVisuals {
   /** Spooled main thruster output (0..1.55). Always 0 when Brake is held! */
   mainSpool?: number;
@@ -26,8 +28,35 @@ export interface ThrusterTelemetryVisuals {
   sideslipRad?: number;
   /** Per-structure thermal heating distribution (nose, wing leading edges, ventral belly) */
   structuralHeat?: StructuralThermalDistribution;
+  /** Unit vector in ship body frame (+X right, +Y up, -Z forward) pointing into oncoming airflow */
+  airflowDirBody?: { x: number; y: number; z: number };
+  /** Planetary atmospheric plasma entry chemistry tint (e.g. orange-gold N2/O2, crimson CO2, cyan-violet H2/CH4) */
+  plasmaColorHex?: string;
   /** Explicit brake button held flag */
   brakeHeld?: boolean;
+  /** Live modular spacecraft component damage state for localized visual damage & asymmetric engine plumes */
+  damageState?: ShipDamageState;
+}
+
+export type DetachablePartId =
+  | 'leftWing'
+  | 'rightWing'
+  | 'leftTail'
+  | 'rightTail'
+  | 'portEngine'
+  | 'starboardEngine'
+  | 'leftWeapon'
+  | 'rightWeapon'
+  | 'noseArmor';
+
+export interface DetachedPartCloneResult {
+  partId: DetachablePartId;
+  mesh: THREE.Group;
+  worldPos: THREE.Vector3;
+  worldQuat: THREE.Quaternion;
+  localOutwardDir: THREE.Vector3;
+  massKg: number;
+  dragCoeff: number;
 }
 
 export interface SpaceshipBuildResult {
@@ -42,6 +71,9 @@ export interface SpaceshipBuildResult {
     ailerons: THREE.Object3D[];
     rotors: THREE.Object3D[];
   };
+  detachablePartIds: DetachablePartId[];
+  setDetachedParts: (detached: ReadonlySet<DetachablePartId>) => void;
+  cloneDetachablePart: (partId: DetachablePartId) => DetachedPartCloneResult | null;
   updateAnimation: (
     time: number,
     throttle: number,
@@ -216,6 +248,8 @@ function createReentryPlasmaMaterial(): THREE.ShaderMaterial {
       uTime: { value: 0 },
       uHeat: { value: 0 },
       uAoaRad: { value: 0 },
+      uPlasmaColor: { value: new THREE.Color('#ff8c2e') },
+      uAirflowDir: { value: new THREE.Vector3(0, 0, -1) },
     },
     vertexShader: `
       #include <common>
@@ -224,11 +258,13 @@ function createReentryPlasmaMaterial(): THREE.ShaderMaterial {
       varying vec3 vNormalDir;
       varying vec3 vViewDir;
       varying vec3 vLocalPos;
+      varying vec3 vLocalNormal;
       uniform float uTime;
       uniform float uHeat;
       void main() {
         vUv = uv;
         vLocalPos = position;
+        vLocalNormal = normalize(normal);
         vec3 pos = position;
         float wakeFactor = clamp(1.0 - uv.y, 0.0, 1.0);
         float shimmer = sin(pos.z * 6.5 + uTime * 32.0 + pos.x * 4.0) * 0.032 * uHeat * wakeFactor;
@@ -248,43 +284,47 @@ function createReentryPlasmaMaterial(): THREE.ShaderMaterial {
       varying vec3 vNormalDir;
       varying vec3 vViewDir;
       varying vec3 vLocalPos;
+      varying vec3 vLocalNormal;
       uniform float uTime;
       uniform float uHeat;
       uniform float uAoaRad;
+      uniform vec3 uPlasmaColor;
+      uniform vec3 uAirflowDir;
       void main() {
         float forwardStagnation = clamp(smoothstep(0.02, 0.88, vUv.y), 0.0001, 1.0);
         float rimBase = clamp(1.0 - abs(dot(normalize(vNormalDir), normalize(vViewDir))), 0.0001, 1.0);
         float rim = pow(rimBase, 1.25);
-        // Angle-of-attack ventral compression enhancement (positive AoA heats bottom surface more)
-        float ventralBias = clamp(1.0 - vLocalPos.y * 0.65 + uAoaRad * 1.1, 0.55, 1.45);
+        // Orientation-aware windward compression bias from actual ship-frame airflow vector
+        float windwardAlign = clamp(0.42 + 0.68 * max(0.0, dot(normalize(vLocalNormal), normalize(uAirflowDir))), 0.35, 1.35);
+        float ventralBias = clamp(1.0 - vLocalPos.y * 0.65 + uAoaRad * 1.1, 0.55, 1.45) * windwardAlign;
         // High-speed ionized plasma stream filaments
         float filamentA = sin(vUv.x * 34.0 + uTime * 22.0 - vUv.y * 16.0);
         float filamentB = cos(vUv.x * 19.0 - uTime * 18.0 - vUv.y * 24.0);
         float plasmaFilaments = 0.68 + 0.32 * (filamentA * 0.6 + filamentB * 0.4);
 
-        vec3 outerCrimson = vec3(1.0, 0.22, 0.04);
-        vec3 midAmber = vec3(1.0, 0.58, 0.10);
-        vec3 stagnationWhite = vec3(1.0, 0.96, 0.84);
+        vec3 outerTint = uPlasmaColor * vec3(0.92, 0.28, 0.08);
+        vec3 midPlasma = uPlasmaColor * vec3(1.45, 0.82, 0.32);
+        vec3 stagnationWhite = mix(uPlasmaColor * 1.4, vec3(1.0, 0.96, 0.82), 0.72);
 
-        float coreTemp = clamp(pow(forwardStagnation, 1.75) * uHeat * ventralBias, 0.0, 1.0);
-        vec3 col = mix(outerCrimson, midAmber, smoothstep(0.08, 0.58, coreTemp));
-        col = mix(col, stagnationWhite, smoothstep(0.52, 0.96, coreTemp));
+        float coreTemp = clamp(pow(forwardStagnation, 1.45) * uHeat * ventralBias, 0.0, 1.0);
+        vec3 col = mix(outerTint, midPlasma, smoothstep(0.05, 0.52, coreTemp));
+        col = mix(col, stagnationWhite, smoothstep(0.50, 0.95, coreTemp));
 
         float alpha = clamp(
-          (pow(forwardStagnation, 1.35) * 0.58 + rim * 0.52) *
+          (pow(forwardStagnation, 1.25) * 0.64 + rim * 0.58) *
           plasmaFilaments *
           ventralBias *
-          clamp(uHeat, 0.0, 1.25) * 0.86,
+          clamp(uHeat, 0.0, 1.25) * 0.92,
           0.0,
-          0.90
+          0.94
         );
-        gl_FragColor = vec4(col * (1.25 + uHeat * 0.85), alpha);
+        gl_FragColor = vec4(col * (1.35 + uHeat * 0.95), alpha);
         #include <logdepthbuf_fragment>
       }
     `,
     transparent: true,
     depthWrite: false,
-    blending: THREE.AdditiveBlending,
+    blending: THREE.NormalBlending,
     side: THREE.DoubleSide,
   });
 }
@@ -292,6 +332,7 @@ function createReentryPlasmaMaterial(): THREE.ShaderMaterial {
 interface NozzlePetalEntry {
   mesh: THREE.Object3D;
   baseAngleX: number;
+  engineSide: number; // -1 port, 0 center, +1 starboard
 }
 
 function addEngineAssembly(
@@ -357,7 +398,8 @@ function addEngineAssembly(
     petalMesh.rotation.x = baseAngleX;
     petalPivot.add(petalMesh);
     housingGroup.add(petalPivot);
-    nozzlePetalsOut.push({ mesh: petalMesh, baseAngleX });
+    const engineSide = pos.x < -0.15 ? -1 : pos.x > 0.15 ? 1 : 0;
+    nozzlePetalsOut.push({ mesh: petalMesh, baseAngleX, engineSide });
   }
 
   // Deep turbineinjector ring + glowing interior plasma core disc
@@ -373,6 +415,8 @@ function addEngineAssembly(
   core.position.z = length * 0.78;
   housingGroup.add(core);
 
+  const engineSide = pos.x < -0.15 ? -1 : pos.x > 0.15 ? 1 : 0;
+
   // Animated volumetric electric-blue exhaust plume cone (outer plasma envelope with Mach shock diamonds)
   const plumeGeom = new THREE.ConeGeometry(radius * 0.92, length * 4.45, Math.max(14, segments), 12, true);
   plumeGeom.rotateX(Math.PI / 2);
@@ -382,6 +426,8 @@ function addEngineAssembly(
   materialsOut.push(plumeMat);
   const plume = new THREE.Mesh(plumeGeom, plumeMat);
   plume.userData.isInnerCore = false;
+  plume.userData.isExhaustPlume = true;
+  plume.userData.engineSide = engineSide;
   housingGroup.add(plume);
   plumesOut.push(plume);
 
@@ -394,10 +440,90 @@ function addEngineAssembly(
   materialsOut.push(innerPlumeMat);
   const innerPlume = new THREE.Mesh(innerPlumeGeom, innerPlumeMat);
   innerPlume.userData.isInnerCore = true;
+  innerPlume.userData.isExhaustPlume = true;
+  innerPlume.userData.engineSide = engineSide;
   housingGroup.add(innerPlume);
   plumesOut.push(innerPlume);
 
   parent.add(housingGroup);
+  return housingGroup;
+}
+
+/**
+ * Creates a pivot-aligned detachable sub-assembly group.
+ * `pivot` sits at the anatomical joint (wing root, tail base, engine mount) so bending
+ * rotates naturally around the seam, while `content` offsets back so existing ship-local
+ * mesh coordinates remain 100% unchanged.
+ */
+function createDetachablePivotGroup(
+  parent: THREE.Group,
+  pivotX: number,
+  pivotY: number,
+  pivotZ: number
+): { pivot: THREE.Group; content: THREE.Group } {
+  const pivot = new THREE.Group();
+  pivot.position.set(pivotX, pivotY, pivotZ);
+  const content = new THREE.Group();
+  content.position.set(-pivotX, -pivotY, -pivotZ);
+  pivot.add(content);
+  parent.add(pivot);
+  return { pivot, content };
+}
+
+/**
+ * Builds a 3D jagged charred fracture bulkhead + exposed bent titanium rib spars
+ * + glowing molten-orange sheared inner edge at a detached component's attachment point.
+ */
+function createBrokenStumpGroup(
+  parent: THREE.Group,
+  pos: THREE.Vector3,
+  outwardDir: THREE.Vector3,
+  widthZ: number,
+  heightY: number,
+  charredMat: THREE.Material,
+  emberMat: THREE.Material,
+  sparMat: THREE.Material,
+  geometriesOut: THREE.BufferGeometry[]
+): THREE.Group {
+  const stump = new THREE.Group();
+  stump.position.copy(pos);
+  stump.visible = false;
+
+  // Charred torn outer bulkhead collar
+  const flangeGeom = new THREE.BoxGeometry(0.28, heightY * 0.92, widthZ * 0.94);
+  geometriesOut.push(flangeGeom);
+  const flange = new THREE.Mesh(flangeGeom, charredMat);
+  stump.add(flange);
+
+  // Glowing molten-orange sheared inner rib seam
+  const emberGeom = new THREE.BoxGeometry(0.16, heightY * 0.56, widthZ * 0.74);
+  geometriesOut.push(emberGeom);
+  const ember = new THREE.Mesh(emberGeom, emberMat);
+  ember.position.set(outwardDir.x * 0.12, outwardDir.y * 0.12, outwardDir.z * 0.12);
+  stump.add(ember);
+
+  // 4 jagged bent exposed structural spars & ripped conduit tubes protruding out of the tear
+  const sparGeom = new THREE.BoxGeometry(0.55, 0.08, 0.11);
+  geometriesOut.push(sparGeom);
+  for (let i = 0; i < 4; i++) {
+    const spar = new THREE.Mesh(sparGeom, i % 2 === 0 ? sparMat : charredMat);
+    const t = (i / 3 - 0.5) * widthZ * 0.72;
+    const ty = ((i % 2) * 2 - 1) * heightY * 0.24;
+    spar.position.set(
+      outwardDir.x * (0.26 + (i % 2) * 0.14),
+      ty + outwardDir.y * 0.22,
+      t + outwardDir.z * 0.22
+    );
+    spar.rotation.set(
+      (i - 1.5) * 0.28,
+      (i % 2 === 0 ? 0.32 : -0.26) * (outwardDir.x || 1),
+      (i % 2 === 0 ? -0.35 : 0.28)
+    );
+    stump.add(spar);
+  }
+
+  parent.add(stump);
+  return stump;
 }
 
 /**
@@ -671,6 +797,56 @@ export function buildSpaceship(
   const nozzleSegments = quality === 'HIGH' ? 20 : quality === 'MEDIUM' ? 14 : 10;
   const plumeColor = '#' + mats.emissiveCore.emissive.getHexString();
 
+  // Shared materials for torn fracture stumps on detached wings, tails, engines & weapons
+  const stumpCharredMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#11151d'),
+    roughness: 0.92,
+    metalness: 0.55,
+  });
+  const stumpEmberMat = new THREE.MeshStandardMaterial({
+    color: new THREE.Color('#ff5511'),
+    emissive: new THREE.Color('#ff3b00'),
+    emissiveIntensity: 2.6,
+    roughness: 0.35,
+    metalness: 0.2,
+    toneMapped: false,
+  });
+  extraMaterials.push(stumpCharredMat, stumpEmberMat);
+
+  interface DetachablePartRecord {
+    id: DetachablePartId;
+    pivot: THREE.Group;
+    basePos: THREE.Vector3;
+    baseRot: THREE.Euler;
+    stump: THREE.Group | null;
+    localOutwardDir: THREE.Vector3;
+    massKg: number;
+    dragCoeff: number;
+    side: number;
+  }
+  const detachableMap = new Map<DetachablePartId, DetachablePartRecord>();
+  const registerDetachable = (
+    id: DetachablePartId,
+    pivot: THREE.Group,
+    stump: THREE.Group | null,
+    localOutwardDir: THREE.Vector3,
+    massKg: number,
+    dragCoeff: number,
+    side = 0
+  ) => {
+    detachableMap.set(id, {
+      id,
+      pivot,
+      basePos: pivot.position.clone(),
+      baseRot: pivot.rotation.clone(),
+      stump,
+      localOutwardDir: localOutwardDir.clone().normalize(),
+      massKg,
+      dragCoeff,
+      side,
+    });
+  };
+
   if (shipId === 'vanguard') {
     // =========================================================================
     // 1. ASTRION-01 VANGUARD — Sleek Twin-Engine Forward-Swept Interceptor
@@ -690,7 +866,8 @@ export function buildSpaceship(
     fuselage.receiveShadow = true;
     root.add(fuselage);
 
-    // Front nose sensor probe + armored prow splitter
+    // Front nose sensor probe + armored prow splitter (detachable noseArmor sub-assembly)
+    const noseGrp = createDetachablePivotGroup(root, 0, 0.12, -3.55);
     const prowGeom = createBeveledPlateGeometry(
       [[0, -1.6], [0.44, 0.7], [0.22, 1.0], [-0.22, 1.0], [-0.44, 0.7]],
       0.16,
@@ -700,14 +877,27 @@ export function buildSpaceship(
     geometries.push(prowGeom);
     const prow = new THREE.Mesh(prowGeom, mats.hullSecondary);
     prow.position.set(0, 0.28, -3.55);
-    root.add(prow);
+    noseGrp.content.add(prow);
 
     const probeGeom = new THREE.CylinderGeometry(0.025, 0.06, 1.2, 8);
     probeGeom.rotateX(Math.PI / 2);
     geometries.push(probeGeom);
     const probe = new THREE.Mesh(probeGeom, mats.metallicTrim);
     probe.position.set(0, -0.02, -5.85);
-    root.add(probe);
+    noseGrp.content.add(probe);
+
+    const noseStump = createBrokenStumpGroup(
+      root,
+      new THREE.Vector3(0, 0.12, -3.4),
+      new THREE.Vector3(0, 0.15, -1),
+      0.55,
+      0.34,
+      stumpCharredMat,
+      stumpEmberMat,
+      mats.metallicTrim,
+      geometries
+    );
+    registerDetachable('noseArmor', noseGrp.pivot, noseStump, new THREE.Vector3(0, 0.35, -1), 160, 0.85, 0);
 
     // Sculpted panoramic cockpit
     addCockpitAssembly(root, -1.15, 0.56, 2.75, 1.18, 0.62, mats, quality, geometries);
@@ -732,9 +922,9 @@ export function buildSpaceship(
       root.add(strip);
     }
 
-    // Twin lateral intake ducts + forward-swept main wings + wingtip extensions + canted twin fins
+    // Twin lateral intake ducts + detachable swept wings + detachable twin tail fins + detachable cannons + engines
     for (const side of [-1, 1] as const) {
-      // Side intake cowling
+      // Side intake cowling (remains on core hull)
       const intakeGeom = createBeveledPlateGeometry(
         [[-0.36, -1.2], [0.36, -0.9], [0.44, 1.3], [-0.36, 1.5]],
         0.52,
@@ -753,7 +943,8 @@ export function buildSpaceship(
       intakeGlow.position.set(side * 1.48, 0.02, -0.18);
       root.add(intakeGlow);
 
-      // Main swept delta wing
+      // DETACHABLE WING ASSEMBLY (swept wing + armor + chine glow + winglet + nav lights + aileron)
+      const wingGrp = createDetachablePivotGroup(root, side * 1.52, 0.0, 1.65);
       const mainWingGeom = createSweptWingGeometry({
         side,
         rootX: 1.38,
@@ -769,9 +960,8 @@ export function buildSpaceship(
       geometries.push(mainWingGeom);
       const mainWing = new THREE.Mesh(mainWingGeom, mats.hullPrimary);
       mainWing.castShadow = true;
-      root.add(mainWing);
+      wingGrp.content.add(mainWing);
 
-      // Layered armor plate on top of wing
       const wingArmorGeom = createBeveledPlateGeometry(
         [[0, -0.75], [2.1, -0.15], [1.9, 0.72], [0, 0.95]],
         0.09,
@@ -783,18 +973,16 @@ export function buildSpaceship(
       const wingArmor = new THREE.Mesh(wingArmorGeom, mats.hullSecondary);
       wingArmor.position.set(side * 2.55, 0.08, 1.88);
       wingArmor.rotation.z = side * -0.06;
-      root.add(wingArmor);
+      wingGrp.content.add(wingArmor);
 
-      // Glowing wing leading-edge chine accent strip
       const wingChineGlowGeom = new THREE.BoxGeometry(2.6, 0.055, 0.11);
       geometries.push(wingChineGlowGeom);
       const wingChineGlow = new THREE.Mesh(wingChineGlowGeom, mats.emissiveAccent);
       wingChineGlow.position.set(side * 3.1, -0.01, 0.98);
       wingChineGlow.rotation.y = side * -0.34;
       wingChineGlow.rotation.z = side * -0.06;
-      root.add(wingChineGlow);
+      wingGrp.content.add(wingChineGlow);
 
-      // Wingtip vertical extension + navigation strobe
       const wingletGeom = createBeveledPlateGeometry(
         [[0, -0.65], [0.85, 0.15], [0.75, 0.72], [0, 0.52]],
         0.1,
@@ -805,30 +993,51 @@ export function buildSpaceship(
       const winglet = new THREE.Mesh(wingletGeom, mats.armorDark);
       winglet.position.set(side * 5.2, 0.12, 2.02);
       winglet.rotation.z = side * -0.22;
-      root.add(winglet);
+      wingGrp.content.add(winglet);
 
       const navGeom = new THREE.BoxGeometry(0.14, 0.14, 0.62);
       geometries.push(navGeom);
       const nav = new THREE.Mesh(navGeom, mats.emissiveCore);
       nav.position.set(side * 5.28, 0.08, 1.98);
-      root.add(nav);
+      wingGrp.content.add(nav);
 
       const navDotGeom = new THREE.BoxGeometry(0.08, 0.08, 0.24);
       geometries.push(navDotGeom);
       const navDot = new THREE.Mesh(navDotGeom, side < 0 ? mats.navPort : mats.navStarboard);
       navDot.position.set(side * 5.26, 0.36, 1.72);
-      root.add(navDot);
+      wingGrp.content.add(navDot);
 
-      // Animated trailing-edge aileron flap
       const flapGeom = new THREE.BoxGeometry(1.5, 0.06, 0.34);
       geometries.push(flapGeom);
       const flap = new THREE.Mesh(flapGeom, mats.metallicTrim);
       flap.position.set(side * 3.1, -0.1, 3.05);
       flap.userData.side = side;
-      root.add(flap);
+      wingGrp.content.add(flap);
       ailerons.push(flap);
 
-      // Canted twin dorsal tail stabilizers
+      const wingStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.56, 0.02, 1.65),
+        new THREE.Vector3(side, 0, 0),
+        2.6,
+        0.34,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftWing' : 'rightWing',
+        wingGrp.pivot,
+        wingStump,
+        new THREE.Vector3(side * 1.0, 0.24, 0.25),
+        420,
+        1.12,
+        side
+      );
+
+      // DETACHABLE TAIL STABILIZER FIN ASSEMBLY
+      const tailGrp = createDetachablePivotGroup(root, side * 1.12, 0.68, 3.25);
       const finGeom = createBeveledPlateGeometry(
         [[0, -0.8], [1.45, 0.55], [1.35, 1.15], [0, 0.85]],
         0.11,
@@ -839,24 +1048,54 @@ export function buildSpaceship(
       const fin = new THREE.Mesh(finGeom, mats.hullSecondary);
       fin.position.set(side * 1.18, 1.16, 3.25);
       fin.rotation.z = side * -0.34;
-      root.add(fin);
+      tailGrp.content.add(fin);
 
-      // Fin trailing-edge cyan trim beacon
       const finTrimGeom = new THREE.BoxGeometry(0.06, 0.95, 0.12);
       geometries.push(finTrimGeom);
       const finTrim = new THREE.Mesh(finTrimGeom, mats.emissiveAccent);
       finTrim.position.set(side * 1.42, 1.32, 3.92);
       finTrim.rotation.z = side * -0.34;
-      root.add(finTrim);
+      tailGrp.content.add(finTrim);
 
-      // Under-wing twin plasma cannon barrels
+      const tailStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.12, 0.68, 3.25),
+        new THREE.Vector3(side * 0.4, 0.9, 0.2),
+        1.45,
+        0.24,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftTail' : 'rightTail',
+        tailGrp.pivot,
+        tailStump,
+        new THREE.Vector3(side * 0.55, 0.85, 0.3),
+        185,
+        1.05,
+        side
+      );
+
+      // DETACHABLE UNDER-WING PLASMA CANNON BARREL
+      const wepGrp = createDetachablePivotGroup(root, side * 1.95, -0.26, 0.55);
       const barrelGeom = new THREE.CylinderGeometry(0.055, 0.095, 2.25, 10);
       barrelGeom.rotateX(Math.PI / 2);
       geometries.push(barrelGeom);
       const barrel = new THREE.Mesh(barrelGeom, mats.metallicTrim);
       barrel.position.set(side * 1.95, -0.26, 0.05);
-      root.add(barrel);
+      wepGrp.content.add(barrel);
       weaponAnchors.push(new THREE.Vector3(side * 1.95, -0.26, -1.15));
+      registerDetachable(
+        side < 0 ? 'leftWeapon' : 'rightWeapon',
+        wepGrp.pivot,
+        null,
+        new THREE.Vector3(side * 0.75, -0.4, -0.35),
+        115,
+        0.72,
+        side
+      );
 
       // Side RCS vernier thruster pods
       const rcsGeom = new THREE.CylinderGeometry(0.11, 0.14, 0.42, 8);
@@ -866,10 +1105,10 @@ export function buildSpaceship(
       rcs.rotation.z = Math.PI / 2;
       root.add(rcs);
 
-      // Twin main vector-thrust engines
+      // DETACHABLE MAIN VECTOR-THRUST ENGINE NACELLE
       const engPos = new THREE.Vector3(side * 0.78, 0.08, 4.15);
       engineAnchors.push(engPos);
-      addEngineAssembly(
+      const engineHousing = addEngineAssembly(
         root,
         engPos,
         0.56,
@@ -881,6 +1120,26 @@ export function buildSpaceship(
         nozzlePetals,
         geometries,
         extraMaterials
+      );
+      const engStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 0.78, 0.08, 3.65),
+        new THREE.Vector3(side * 0.25, 0, 1),
+        0.72,
+        0.72,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.nozzleMetal,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'portEngine' : 'starboardEngine',
+        engineHousing,
+        engStump,
+        new THREE.Vector3(side * 0.45, -0.15, 0.9),
+        520,
+        0.78,
+        side
       );
     }
 
@@ -907,10 +1166,6 @@ export function buildSpaceship(
           greebles.push({
             pos: [s * (0.95 + i * 0.06), 0.56 - i * 0.03, -0.6 + i * 0.95],
             scale: [0.9, 0.7, 1.1],
-          });
-          greebles.push({
-            pos: [s * (2.1 + i * 0.52), 0.12 - i * 0.04, 1.45 + i * 0.25],
-            scale: [0.7, 0.6, 1.3],
           });
         }
       }
@@ -947,8 +1202,9 @@ export function buildSpaceship(
     innerRing.position.set(0, 0.08, 3.25);
     root.add(innerRing);
 
-    // Long forward-swept gull wings + dorsal vertical keel mast
+    // Long forward-swept gull wings + dorsal vertical keel mast (detachable assemblies)
     for (const side of [-1, 1] as const) {
+      const wingGrp = createDetachablePivotGroup(root, side * 1.02, 0.0, 0.85);
       const upperWingGeom = createSweptWingGeometry({
         side,
         rootX: 0.95,
@@ -962,8 +1218,7 @@ export function buildSpaceship(
         tipThickness: 0.08,
       });
       geometries.push(upperWingGeom);
-      const upperWing = new THREE.Mesh(upperWingGeom, mats.hullPrimary);
-      root.add(upperWing);
+      wingGrp.content.add(new THREE.Mesh(upperWingGeom, mats.hullPrimary));
 
       const lowerStrutGeom = createSweptWingGeometry({
         side,
@@ -978,25 +1233,56 @@ export function buildSpaceship(
         tipThickness: 0.08,
       });
       geometries.push(lowerStrutGeom);
-      root.add(new THREE.Mesh(lowerStrutGeom, mats.hullSecondary));
+      wingGrp.content.add(new THREE.Mesh(lowerStrutGeom, mats.hullSecondary));
 
       const navGeom = new THREE.BoxGeometry(0.14, 0.1, 0.6);
       geometries.push(navGeom);
       const nav = new THREE.Mesh(navGeom, side < 0 ? mats.navPort : mats.navStarboard);
       nav.position.set(side * 5.85, 0.66, -0.35);
-      root.add(nav);
+      wingGrp.content.add(nav);
 
+      const wingStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.05, 0.0, 0.85),
+        new THREE.Vector3(side, 0.1, 0),
+        2.2,
+        0.32,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftWing' : 'rightWing',
+        wingGrp.pivot,
+        wingStump,
+        new THREE.Vector3(side, 0.3, -0.2),
+        380,
+        1.15,
+        side
+      );
+
+      const wepGrp = createDetachablePivotGroup(root, side * 1.45, -0.22, -1.1);
       const barrelGeom = new THREE.CylinderGeometry(0.045, 0.07, 2.0, 8);
       barrelGeom.rotateX(Math.PI / 2);
       geometries.push(barrelGeom);
       const barrel = new THREE.Mesh(barrelGeom, mats.metallicTrim);
       barrel.position.set(side * 1.45, -0.22, -1.6);
-      root.add(barrel);
+      wepGrp.content.add(barrel);
       weaponAnchors.push(new THREE.Vector3(side * 1.45, -0.22, -2.7));
+      registerDetachable(
+        side < 0 ? 'leftWeapon' : 'rightWeapon',
+        wepGrp.pivot,
+        null,
+        new THREE.Vector3(side * 0.7, -0.35, -0.4),
+        105,
+        0.72,
+        side
+      );
 
       const sideEng = new THREE.Vector3(side * 1.32, 0.05, 3.6);
       engineAnchors.push(sideEng);
-      addEngineAssembly(
+      const engHousing = addEngineAssembly(
         root,
         sideEng,
         0.36,
@@ -1008,6 +1294,26 @@ export function buildSpaceship(
         nozzlePetals,
         geometries,
         extraMaterials
+      );
+      const engStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.32, 0.05, 3.2),
+        new THREE.Vector3(side * 0.3, 0, 1),
+        0.52,
+        0.52,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.nozzleMetal,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'portEngine' : 'starboardEngine',
+        engHousing,
+        engStump,
+        new THREE.Vector3(side * 0.5, -0.15, 0.9),
+        340,
+        0.8,
+        side
       );
     }
 
@@ -1028,7 +1334,8 @@ export function buildSpaceship(
       extraMaterials
     );
 
-    // Tall dorsal telemetry fin
+    // Tall dorsal telemetry fin (detachable leftTail)
+    const dorsalGrp = createDetachablePivotGroup(root, 0, 0.66, 2.55);
     const dorsalFinGeom = createBeveledPlateGeometry(
       [[0, -1.0], [1.95, 0.75], [1.75, 1.45], [0, 1.15]],
       0.12,
@@ -1038,7 +1345,19 @@ export function buildSpaceship(
     geometries.push(dorsalFinGeom);
     const dorsalFin = new THREE.Mesh(dorsalFinGeom, mats.armorDark);
     dorsalFin.position.set(0, 1.42, 2.55);
-    root.add(dorsalFin);
+    dorsalGrp.content.add(dorsalFin);
+    const dorsalStump = createBrokenStumpGroup(
+      root,
+      new THREE.Vector3(0, 0.68, 2.55),
+      new THREE.Vector3(0, 1, 0.2),
+      1.6,
+      0.24,
+      stumpCharredMat,
+      stumpEmberMat,
+      mats.metallicTrim,
+      geometries
+    );
+    registerDetachable('leftTail', dorsalGrp.pivot, dorsalStump, new THREE.Vector3(0.2, 1, 0.3), 195, 1.05, 0);
 
     addRetroBrakeAssembly(
       root,
@@ -1068,24 +1387,24 @@ export function buildSpaceship(
     // Reinforced bridge canopy set back behind heavy prow armor
     addCockpitAssembly(root, -0.95, 0.92, 2.25, 1.42, 0.56, mats, quality, geometries);
 
-    // Twin armored forward booms + heavy stubby gunship wings + quad turbine pods
+    // Twin armored forward booms + detachable gunship wings + rail-cannons + quad turbine pods
     for (const side of [-1, 1] as const) {
+      const wingGrp = createDetachablePivotGroup(root, side * 1.75, 0.0, 0.25);
+
       const boomGeom = new THREE.BoxGeometry(0.95, 0.78, 6.4);
       geometries.push(boomGeom);
       const boom = new THREE.Mesh(boomGeom, mats.hullSecondary);
       boom.position.set(side * 2.25, 0.0, -0.35);
-      root.add(boom);
+      wingGrp.content.add(boom);
 
-      // Sloped prow cap on each boom
       const capGeom = new THREE.ConeGeometry(0.66, 1.6, 4);
       capGeom.rotateY(Math.PI / 4);
       capGeom.rotateX(-Math.PI / 2);
       geometries.push(capGeom);
       const cap = new THREE.Mesh(capGeom, mats.armorDark);
       cap.position.set(side * 2.25, 0.0, -4.3);
-      root.add(cap);
+      wingGrp.content.add(cap);
 
-      // Armored bridge wings connecting hull to booms & outer hardpoints
       const wingGeom = createSweptWingGeometry({
         side,
         rootX: 1.6,
@@ -1099,42 +1418,106 @@ export function buildSpaceship(
         tipThickness: 0.24,
       });
       geometries.push(wingGeom);
-      root.add(new THREE.Mesh(wingGeom, mats.hullPrimary));
+      wingGrp.content.add(new THREE.Mesh(wingGeom, mats.hullPrimary));
 
-      // Heavy rail-cannon turret barrel
+      const radGeom = new THREE.BoxGeometry(0.12, 0.22, 3.2);
+      geometries.push(radGeom);
+      const rad = new THREE.Mesh(radGeom, mats.emissiveAccent);
+      rad.position.set(side * 2.75, 0.08, 0.2);
+      wingGrp.content.add(rad);
+
+      const wingStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.76, 0.0, 0.45),
+        new THREE.Vector3(side, 0, 0),
+        3.2,
+        0.58,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftWing' : 'rightWing',
+        wingGrp.pivot,
+        wingStump,
+        new THREE.Vector3(side, 0.18, 0.15),
+        680,
+        1.18,
+        side
+      );
+
+      // Detachable heavy rail-cannon turret barrel
+      const wepGrp = createDetachablePivotGroup(root, side * 2.25, 0.52, -2.0);
       const railGeom = new THREE.CylinderGeometry(0.12, 0.16, 3.2, 10);
       railGeom.rotateX(Math.PI / 2);
       geometries.push(railGeom);
       const rail = new THREE.Mesh(railGeom, mats.metallicTrim);
       rail.position.set(side * 2.25, 0.52, -3.2);
-      root.add(rail);
+      wepGrp.content.add(rail);
       weaponAnchors.push(new THREE.Vector3(side * 2.25, 0.52, -4.9));
+      registerDetachable(
+        side < 0 ? 'leftWeapon' : 'rightWeapon',
+        wepGrp.pivot,
+        null,
+        new THREE.Vector3(side * 0.65, 0.4, -0.5),
+        210,
+        0.75,
+        side
+      );
 
-      // Glow radiator stripe on boom flank
-      const radGeom = new THREE.BoxGeometry(0.12, 0.22, 3.2);
-      geometries.push(radGeom);
-      const rad = new THREE.Mesh(radGeom, mats.emissiveAccent);
-      rad.position.set(side * 2.75, 0.08, 0.2);
-      root.add(rad);
+      // Quad heavy engine array (inner fixed + outer detachable per side)
+      const innerEngPos = new THREE.Vector3(side * 0.92, 0.16, 3.55);
+      engineAnchors.push(innerEngPos);
+      addEngineAssembly(
+        root,
+        innerEngPos,
+        0.58,
+        1.38,
+        mats,
+        plumeColor,
+        nozzleSegments,
+        exhaustPlumes,
+        nozzlePetals,
+        geometries,
+        extraMaterials
+      );
 
-      // Quad heavy engine array (inner + outer per side)
-      for (const [ex, ey] of [[side * 0.92, 0.16], [side * 2.25, 0.02]]) {
-        const engPos = new THREE.Vector3(ex, ey, 3.55);
-        engineAnchors.push(engPos);
-        addEngineAssembly(
-          root,
-          engPos,
-          0.58,
-          1.38,
-          mats,
-          plumeColor,
-          nozzleSegments,
-          exhaustPlumes,
-          nozzlePetals,
-          geometries,
-          extraMaterials
-        );
-      }
+      const outerEngPos = new THREE.Vector3(side * 2.25, 0.02, 3.55);
+      engineAnchors.push(outerEngPos);
+      const outerEngHousing = addEngineAssembly(
+        root,
+        outerEngPos,
+        0.58,
+        1.38,
+        mats,
+        plumeColor,
+        nozzleSegments,
+        exhaustPlumes,
+        nozzlePetals,
+        geometries,
+        extraMaterials
+      );
+      const engStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 2.25, 0.02, 3.05),
+        new THREE.Vector3(side * 0.25, 0, 1),
+        0.74,
+        0.74,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.nozzleMetal,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'portEngine' : 'starboardEngine',
+        outerEngHousing,
+        engStump,
+        new THREE.Vector3(side * 0.5, -0.1, 0.9),
+        620,
+        0.82,
+        side
+      );
     }
 
     addRetroBrakeAssembly(
@@ -1169,7 +1552,8 @@ export function buildSpaceship(
     addCockpitAssembly(root, -1.65, 0.38, 2.6, 1.05, 0.42, mats, quality, geometries);
 
     for (const side of [-1, 1] as const) {
-      // Swept angular flying-wing outer panels
+      // Detachable swept angular flying-wing outer panels
+      const wingGrp = createDetachablePivotGroup(root, side * 1.98, 0.0, 0.95);
       const stealthWing = createSweptWingGeometry({
         side,
         rootX: 1.9,
@@ -1183,17 +1567,38 @@ export function buildSpaceship(
         tipThickness: 0.07,
       });
       geometries.push(stealthWing);
-      root.add(new THREE.Mesh(stealthWing, mats.hullPrimary));
+      wingGrp.content.add(new THREE.Mesh(stealthWing, mats.hullPrimary));
 
-      // Sawtooth stealth leading-edge accent strip
       const edgeStripGeom = new THREE.BoxGeometry(2.8, 0.06, 0.14);
       geometries.push(edgeStripGeom);
       const edgeStrip = new THREE.Mesh(edgeStripGeom, mats.emissiveAccent);
       edgeStrip.position.set(side * 3.6, 0.09, 0.82);
       edgeStrip.rotation.y = side * -0.52;
-      root.add(edgeStrip);
+      wingGrp.content.add(edgeStrip);
 
-      // Sharp inward-canted twin stealth tail fins
+      const wingStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 2.02, 0.02, 0.95),
+        new THREE.Vector3(side, 0, 0),
+        2.8,
+        0.28,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftWing' : 'rightWing',
+        wingGrp.pivot,
+        wingStump,
+        new THREE.Vector3(side, 0.2, 0.35),
+        410,
+        1.16,
+        side
+      );
+
+      // Detachable inward-canted stealth tail fins
+      const tailGrp = createDetachablePivotGroup(root, side * 1.45, 0.45, 2.75);
       const finGeom = createBeveledPlateGeometry(
         [[0, -0.75], [1.1, 0.45], [0.95, 0.95], [0, 0.65]],
         0.09,
@@ -1204,14 +1609,35 @@ export function buildSpaceship(
       const fin = new THREE.Mesh(finGeom, mats.armorDark);
       fin.position.set(side * 1.45, 0.72, 2.75);
       fin.rotation.z = side * 0.48;
-      root.add(fin);
+      tailGrp.content.add(fin);
+
+      const tailStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 1.45, 0.45, 2.75),
+        new THREE.Vector3(side * 0.25, 0.9, 0.2),
+        1.15,
+        0.22,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.metallicTrim,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'leftTail' : 'rightTail',
+        tailGrp.pivot,
+        tailStump,
+        new THREE.Vector3(side * 0.4, 0.9, 0.3),
+        155,
+        1.02,
+        side
+      );
 
       // Recessed internal weapon bays
       weaponAnchors.push(new THREE.Vector3(side * 1.65, -0.15, -2.5));
 
       const engPos = new THREE.Vector3(side * 0.85, 0.06, 3.85);
       engineAnchors.push(engPos);
-      addEngineAssembly(
+      const engHousing = addEngineAssembly(
         root,
         engPos,
         0.5,
@@ -1223,6 +1649,26 @@ export function buildSpaceship(
         nozzlePetals,
         geometries,
         extraMaterials
+      );
+      const engStump = createBrokenStumpGroup(
+        root,
+        new THREE.Vector3(side * 0.85, 0.06, 3.4),
+        new THREE.Vector3(side * 0.2, 0, 1),
+        0.64,
+        0.56,
+        stumpCharredMat,
+        stumpEmberMat,
+        mats.nozzleMetal,
+        geometries
+      );
+      registerDetachable(
+        side < 0 ? 'portEngine' : 'starboardEngine',
+        engHousing,
+        engStump,
+        new THREE.Vector3(side * 0.4, -0.1, 0.92),
+        460,
+        0.78,
+        side
       );
     }
 
@@ -1303,6 +1749,174 @@ export function buildSpaceship(
     root.add(muzzleLight);
   }
 
+  // Freeze local matrices on all static hull/wing/cockpit/engine meshes so Three.js never recomputes
+  // compose(position, quaternion, scale) on static ship parts every frame across the player & combat drones.
+  const dynamicObjects = new Set<THREE.Object3D>([
+    outerRoot,
+    root,
+    reentryRig.group,
+    ...ailerons,
+    ...rotors,
+    ...exhaustPlumes,
+    ...retroPlumes,
+    ...muzzleFlashes,
+  ]);
+  for (let i = 0; i < nozzlePetals.length; i++) {
+    dynamicObjects.add(nozzlePetals[i].mesh);
+  }
+  // Keep every detachable part pivot & its fracture stump dynamic so progressive bending & detachment work live
+  for (const rec of detachableMap.values()) {
+    dynamicObjects.add(rec.pivot);
+    if (rec.stump) dynamicObjects.add(rec.stump);
+  }
+  reentryRig.group.traverse((child) => dynamicObjects.add(child));
+  for (let i = 0; i < muzzleFlashes.length; i++) {
+    muzzleFlashes[i].traverse((child) => dynamicObjects.add(child));
+  }
+  root.traverse((child) => {
+    if (!dynamicObjects.has(child)) {
+      child.matrixAutoUpdate = false;
+      child.updateMatrix();
+    }
+  });
+
+  // Track externally synced detached parts (driven by AstrionEngine on collision/combat breakup & cleared on repair)
+  const detachedVisualSet = new Set<DetachablePartId>();
+
+  const setDetachedParts = (detached: ReadonlySet<DetachablePartId>) => {
+    detachedVisualSet.clear();
+    for (const id of detached) detachedVisualSet.add(id);
+    for (const rec of detachableMap.values()) {
+      const isOff = detachedVisualSet.has(rec.id);
+      rec.pivot.visible = !isOff;
+      if (rec.stump) rec.stump.visible = isOff;
+    }
+  };
+
+  /**
+   * Clones the EXACT real 3D spacecraft sub-assembly (swept wing, canted tail fin, cylindrical de Laval
+   * engine nacelle, cannon barrel, or prow armor) at its exact live world transform, centered around its
+   * true bounding-box center of mass and capped with a glowing sheared fracture edge, ready to tumble
+   * away through space as authentic detached ship debris!
+   */
+  const cloneDetachablePart = (partId: DetachablePartId): DetachedPartCloneResult | null => {
+    const rec = detachableMap.get(partId);
+    if (!rec) return null;
+
+    outerRoot.updateMatrixWorld(true);
+    const prevVis = rec.pivot.visible;
+    rec.pivot.visible = true;
+
+    const pivotWorldPos = new THREE.Vector3();
+    const pivotWorldQuat = new THREE.Quaternion();
+    rec.pivot.getWorldPosition(pivotWorldPos);
+    rec.pivot.getWorldQuaternion(pivotWorldQuat);
+
+    // Clone the actual 3D part hierarchy
+    const rawClone = rec.pivot.clone(true);
+    rawClone.position.set(0, 0, 0);
+    rawClone.rotation.set(0, 0, 0);
+    rawClone.scale.set(1, 1, 1);
+    rawClone.visible = true;
+
+    // Strip exhaust plume cones and replace ship-center-uniform hull materials with clean
+    // livery-matched scarred PBR materials so the detached wing/tail/thruster looks 100% like
+    // the real ship part everywhere in space (even after the ship flies away or repairs!).
+    const staticDebrisMatCache = new Map<THREE.Material, THREE.Material>();
+    const toRemove: THREE.Object3D[] = [];
+    rawClone.traverse((child) => {
+      child.matrixAutoUpdate = true;
+      child.visible = true;
+      if (child.userData && child.userData.isExhaustPlume) {
+        toRemove.push(child);
+        return;
+      }
+      if ((child as THREE.Mesh).isMesh) {
+        const mesh = child as THREE.Mesh;
+        const srcMat = mesh.material as THREE.MeshStandardMaterial;
+        if (srcMat && !Array.isArray(srcMat)) {
+          let cached = staticDebrisMatCache.get(srcMat);
+          if (!cached) {
+            const isEmissive = srcMat === mats.emissiveCore || srcMat === mats.emissiveAccent || srcMat === mats.navPort || srcMat === mats.navStarboard;
+            const clonedMat = new THREE.MeshStandardMaterial({
+              color: srcMat.color ? srcMat.color.clone().multiplyScalar(isEmissive ? 0.55 : 0.78) : new THREE.Color('#64748b'),
+              map: srcMat.map ?? null,
+              normalMap: srcMat.normalMap ?? null,
+              normalScale: srcMat.normalScale ? srcMat.normalScale.clone() : new THREE.Vector2(0.7, 0.7),
+              roughness: isEmissive ? 0.35 : Math.min(0.88, (srcMat.roughness ?? 0.4) + 0.22),
+              metalness: isEmissive ? 0.2 : Math.max(0.35, (srcMat.metalness ?? 0.6) * 0.9),
+              emissive: isEmissive && srcMat.emissive ? srcMat.emissive.clone() : new THREE.Color('#000000'),
+              emissiveIntensity: isEmissive ? 0.65 : 0,
+            });
+            cached = clonedMat;
+            staticDebrisMatCache.set(srcMat, cached);
+          }
+          mesh.material = cached;
+          mesh.userData.ownedMaterial = true;
+        }
+      }
+    });
+    for (const rem of toRemove) {
+      rem.parent?.remove(rem);
+    }
+
+    // Add a charred glowing sheared fracture cap right at the snapped root of the flying part
+    const capMat = new THREE.MeshStandardMaterial({
+      color: new THREE.Color('#ff5511'),
+      emissive: new THREE.Color('#ff3b00'),
+      emissiveIntensity: 2.2,
+      roughness: 0.4,
+      metalness: 0.2,
+      toneMapped: false,
+    });
+    const capMesh = new THREE.Mesh(
+      new THREE.BoxGeometry(0.24, 0.28, 0.85),
+      capMat
+    );
+    capMesh.userData.ownedGeometry = true;
+    capMesh.userData.ownedMaterial = true;
+    rawClone.add(capMesh);
+
+    // Recenter cloned meshes around their true 3D geometric center so tumbling spin looks physically natural
+    rawClone.updateMatrixWorld(true);
+    const bbox = new THREE.Box3().setFromObject(rawClone);
+    const localCenter = new THREE.Vector3();
+    if (!bbox.isEmpty()) {
+      bbox.getCenter(localCenter);
+    }
+
+    const wrapper = new THREE.Group();
+    rawClone.position.copy(localCenter).negate();
+    wrapper.add(rawClone);
+
+    const worldCenterOffset = localCenter.clone().applyQuaternion(pivotWorldQuat);
+    const finalWorldPos = pivotWorldPos.clone().add(worldCenterOffset);
+
+    rec.pivot.visible = prevVis;
+
+    return {
+      partId,
+      mesh: wrapper,
+      worldPos: finalWorldPos,
+      worldQuat: pivotWorldQuat,
+      localOutwardDir: rec.localOutwardDir.clone(),
+      massKg: rec.massKg,
+      dragCoeff: rec.dragCoeff,
+    };
+  };
+
+  // Zero-GC scratch buffers for orientation-aware reentry thermal & ship-local damage shading
+  const _airflowBodyScratch = new THREE.Vector3(0, 0, -1);
+  const _airflowWorldScratch = new THREE.Vector3(0, 0, -1);
+  const _shipWorldPosScratch = new THREE.Vector3();
+  const _shipWorldQuatScratch = new THREE.Quaternion();
+  const _shipRightScratch = new THREE.Vector3(1, 0, 0);
+  const _shipUpScratch = new THREE.Vector3(0, 1, 0);
+  const _shipFwdScratch = new THREE.Vector3(0, 0, 1);
+  let lastSheathColorHex = '#ff8c2e';
+  let wasThermallyHot = true;
+  let wasDamaged = true;
+
   const updateAnimation = (
     time: number,
     throttle: number,
@@ -1319,11 +1933,161 @@ export function buildSpaceship(
     root.rotation.x = THREE.MathUtils.clamp(pitchInput * 0.055, -0.09, 0.09);
     root.position.set(0, 0, 0);
 
-    // 1. Structure-Conformant Atmospheric Re-entry Plasma & Leading-Edge Shock Sheaths
+    // 1. Structure-Conformant Atmospheric Re-entry Plasma & Geometry-Aware Hull Surface Heating
     const clampedHeat = Math.max(0, Math.min(1.25, reentryHeat));
     const structHeat = telemetry?.structuralHeat;
     const aoaRad = telemetry?.aoaRad ?? 0;
     const sideslipRad = telemetry?.sideslipRad ?? 0;
+    const plasmaHex = telemetry?.plasmaColorHex ?? '#ff8c2e';
+    const afBody = telemetry?.airflowDirBody ?? structHeat?.airflowDirBody;
+
+    if (afBody) {
+      _airflowBodyScratch.set(afBody.x, afBody.y, afBody.z);
+      if (_airflowBodyScratch.lengthSq() > 1e-6) {
+        _airflowBodyScratch.normalize();
+      } else {
+        _airflowBodyScratch.set(0, 0, -1);
+      }
+    } else {
+      _airflowBodyScratch.set(0, 0, -1);
+    }
+
+    // Drive geometry- and orientation-aware PBR hull material thermal glow directly on nose/wings/belly/flanks
+    const isThermallyHot = clampedHeat > 0.002;
+    if (isThermallyHot || wasThermallyHot) {
+      wasThermallyHot = isThermallyHot;
+      outerRoot.getWorldQuaternion(_shipWorldQuatScratch);
+      outerRoot.getWorldPosition(_shipWorldPosScratch);
+      _airflowWorldScratch.copy(_airflowBodyScratch).applyQuaternion(_shipWorldQuatScratch).normalize();
+      mats.updateThermalUniforms(clampedHeat, _airflowWorldScratch, _shipWorldPosScratch, plasmaHex, time);
+    }
+
+    // 1b. Localized 5-Stage Component Damage Visuals:
+    //     - True ship-local coordinates for scratches, physical dents, blast craters & glowing fractures
+    //     - Real physical bending/warping (Stages 2–3) on wings, tails, engines & cannons
+    //     - Real part disappearance + glowing jagged broken stump reveal (Stage 4 / detached)
+    const dmgState = telemetry?.damageState;
+    let portEngineRatio = 1.0;
+    let starboardEngineRatio = 1.0;
+    let portWingDmg = 0;
+    let starboardWingDmg = 0;
+    if (dmgState) {
+      const m = dmgState.modules;
+      portWingDmg = THREE.MathUtils.clamp(1 - (m.leftWing ?? 100) / 100, 0, 1);
+      starboardWingDmg = THREE.MathUtils.clamp(1 - (m.rightWing ?? 100) / 100, 0, 1);
+      const noseDmg = THREE.MathUtils.clamp(
+        1 - Math.min(m.cockpit ?? 100, m.sensorsTargeting ?? 100) / 100,
+        0,
+        1
+      );
+      const aftDmg = THREE.MathUtils.clamp(
+        1 - Math.min(m.mainEngines ?? 100, m.stabilizer ?? 100) / 100,
+        0,
+        1
+      );
+      const hullDmg = THREE.MathUtils.clamp(1 - (m.hull ?? 100) / 100, 0, 1);
+      const tailDmg = THREE.MathUtils.clamp(1 - (m.stabilizer ?? 100) / 100, 0, 1);
+      const wepDmg = THREE.MathUtils.clamp(1 - (m.weapons ?? 100) / 100, 0, 1);
+      const portEngDmg = THREE.MathUtils.clamp(1 - (dmgState.portEngineHealth ?? 100) / 100, 0, 1);
+      const stbdEngDmg = THREE.MathUtils.clamp(1 - (dmgState.starboardEngineHealth ?? 100) / 100, 0, 1);
+      const powerHealth = m.electricalPower ?? 100;
+      const arcPulse =
+        powerHealth < 60
+          ? Math.max(0, Math.sin(time * 31.0) * 0.75 + 0.25) * ((60 - powerHealth) / 60)
+          : 0;
+
+      const maxAnyDmg = Math.max(portWingDmg, starboardWingDmg, noseDmg, aftDmg, hullDmg, tailDmg, wepDmg);
+      const isDamaged = maxAnyDmg > 0.01 || detachedVisualSet.size > 0;
+      if (isDamaged || wasDamaged) {
+        wasDamaged = isDamaged;
+        outerRoot.updateMatrixWorld(true);
+        root.matrixWorld.extractBasis(_shipRightScratch, _shipUpScratch, _shipFwdScratch);
+        _shipRightScratch.normalize();
+        _shipUpScratch.normalize();
+        _shipFwdScratch.normalize();
+        _shipWorldPosScratch.setFromMatrixPosition(root.matrixWorld);
+        mats.updateDamageUniforms(
+          portWingDmg,
+          starboardWingDmg,
+          noseDmg,
+          aftDmg,
+          hullDmg,
+          arcPulse,
+          _shipWorldPosScratch,
+          _shipRightScratch,
+          _shipUpScratch,
+          _shipFwdScratch,
+          time
+        );
+      }
+
+      // Drive real physical bending (Stage 2–3) and full detachment + stump reveal (Stage 4) on each sub-assembly
+      for (const rec of detachableMap.values()) {
+        const isDetached = detachedVisualSet.has(rec.id);
+        rec.pivot.visible = !isDetached;
+        if (rec.stump) {
+          rec.stump.visible = isDetached;
+        }
+        if (!isDetached) {
+          let partDmg = 0;
+          if (rec.id === 'leftWing') partDmg = portWingDmg;
+          else if (rec.id === 'rightWing') partDmg = starboardWingDmg;
+          else if (rec.id === 'leftTail' || rec.id === 'rightTail') partDmg = tailDmg;
+          else if (rec.id === 'portEngine') partDmg = portEngDmg;
+          else if (rec.id === 'starboardEngine') partDmg = stbdEngDmg;
+          else if (rec.id === 'leftWeapon' || rec.id === 'rightWeapon') partDmg = wepDmg;
+          else if (rec.id === 'noseArmor') partDmg = noseDmg;
+
+          if (partDmg > 0.22) {
+            const bend = THREE.MathUtils.clamp((partDmg - 0.22) / 0.78, 0, 1);
+            const rattle = Math.sin(time * (28 + rec.side * 5)) * 0.018 * bend * (0.35 + Math.abs(throttle));
+            if (rec.id === 'leftWing' || rec.id === 'rightWing') {
+              // Damaged wing visibly droops & sweeps crookedly backward with aerodynamic flutter!
+              rec.pivot.rotation.set(
+                bend * 0.08 + rattle,
+                rec.baseRot.y + rec.side * bend * 0.19,
+                rec.baseRot.z + rec.side * -bend * 0.26 + rattle * 0.8
+              );
+            } else if (rec.id === 'leftTail' || rec.id === 'rightTail') {
+              // Damaged tail fin cants crookedly sideways and twists
+              rec.pivot.rotation.set(
+                rec.baseRot.x + bend * 0.16,
+                rec.baseRot.y + (rec.side || 1) * bend * 0.18,
+                rec.baseRot.z + (rec.side || 1) * bend * 0.34 + rattle
+              );
+            } else if (rec.id === 'portEngine' || rec.id === 'starboardEngine') {
+              // Damaged thruster nacelle tilts misaligned and shudders violently under thrust
+              rec.pivot.rotation.set(
+                rec.baseRot.x - bend * 0.14 + rattle * 2.2,
+                rec.baseRot.y + rec.side * bend * 0.16 + rattle * 1.6,
+                rec.baseRot.z + rattle * 1.4
+              );
+            } else if (rec.id === 'noseArmor') {
+              rec.pivot.rotation.set(bend * 0.14, bend * 0.09, -bend * 0.11);
+            } else {
+              // Bent weapon barrel
+              rec.pivot.rotation.set(-bend * 0.12, rec.side * bend * 0.18, 0);
+            }
+          } else {
+            rec.pivot.rotation.copy(rec.baseRot);
+          }
+        }
+      }
+
+      // Pulse molten ember glow on exposed broken stumps while any part is sheared off
+      if (detachedVisualSet.size > 0) {
+        stumpEmberMat.emissiveIntensity = 2.1 + Math.sin(time * 9.5) * 0.65;
+      }
+
+      portEngineRatio =
+        dmgState.disabled || detachedVisualSet.has('portEngine')
+          ? 0
+          : THREE.MathUtils.clamp(dmgState.portEngineHealth / 100, 0, 1);
+      starboardEngineRatio =
+        dmgState.disabled || detachedVisualSet.has('starboardEngine')
+          ? 0
+          : THREE.MathUtils.clamp(dmgState.starboardEngineHealth / 100, 0, 1);
+    }
 
     reentryRig.group.visible = clampedHeat > 0.035;
     if (reentryRig.group.visible) {
@@ -1331,21 +2095,31 @@ export function buildSpaceship(
       const wingH = structHeat ? structHeat.wingLeadingEdgeHeat : clampedHeat * 0.92;
       const bellyH = structHeat ? structHeat.ventralBellyHeat : clampedHeat * 0.82;
 
+      if (plasmaHex !== lastSheathColorHex) {
+        lastSheathColorHex = plasmaHex;
+        reentryRig.noseMat.uniforms.uPlasmaColor.value.set(plasmaHex);
+        reentryRig.wingEdgeMat.uniforms.uPlasmaColor.value.set(plasmaHex);
+        reentryRig.bellyMat.uniforms.uPlasmaColor.value.set(plasmaHex);
+      }
+
       reentryRig.noseMat.uniforms.uTime.value = time;
       reentryRig.noseMat.uniforms.uHeat.value = noseH;
       reentryRig.noseMat.uniforms.uAoaRad.value = aoaRad;
+      (reentryRig.noseMat.uniforms.uAirflowDir.value as THREE.Vector3).copy(_airflowBodyScratch);
 
       reentryRig.wingEdgeMat.uniforms.uTime.value = time;
       reentryRig.wingEdgeMat.uniforms.uHeat.value = wingH;
       reentryRig.wingEdgeMat.uniforms.uAoaRad.value = aoaRad;
+      (reentryRig.wingEdgeMat.uniforms.uAirflowDir.value as THREE.Vector3).copy(_airflowBodyScratch);
 
       reentryRig.bellyMat.uniforms.uTime.value = time;
       reentryRig.bellyMat.uniforms.uHeat.value = bellyH;
       reentryRig.bellyMat.uniforms.uAoaRad.value = aoaRad;
+      (reentryRig.bellyMat.uniforms.uAirflowDir.value as THREE.Vector3).copy(_airflowBodyScratch);
 
-      // Subtle aerodynamic shock-envelope shift with Angle of Attack & Sideslip
-      reentryRig.group.rotation.x = THREE.MathUtils.clamp(aoaRad * 0.22, -0.14, 0.14);
-      reentryRig.group.rotation.y = THREE.MathUtils.clamp(-sideslipRad * 0.18, -0.12, 0.12);
+      // Aerodynamic shock-envelope shift with Angle of Attack & Sideslip
+      reentryRig.group.rotation.x = THREE.MathUtils.clamp(aoaRad * 0.24, -0.18, 0.18);
+      reentryRig.group.rotation.y = THREE.MathUtils.clamp(-sideslipRad * 0.22, -0.16, 0.16);
     }
 
     // 2. Crisp cannon muzzle flash flares at wingtip barrels
@@ -1363,7 +2137,7 @@ export function buildSpaceship(
       muzzleLight.intensity = flashVisible ? muzzleFlash * 9.5 : 0;
     }
 
-    // 3. De Laval Main Thruster Plume Scaling, Mach Shock Diamonds & Brake Cutoff
+    // 3. De Laval Main Thruster Plume Scaling, Mach Shock Diamonds, Asymmetric Engine Damage & Brake Cutoff
     const brakeActive = Boolean(telemetry?.brakeHeld);
     const rawSpool =
       telemetry?.mainSpool !== undefined
@@ -1396,28 +2170,46 @@ export function buildSpaceship(
       : 0.14 + effectiveSpool * 0.74;
 
     for (const plume of exhaustPlumes) {
-      plume.visible = plumesActive;
-      if (plumesActive) {
+      const side = (plume.userData.engineSide as number) || 0;
+      const sideHealthRatio =
+        side < 0
+          ? portEngineRatio
+          : side > 0
+          ? starboardEngineRatio
+          : (portEngineRatio + starboardEngineRatio) * 0.5;
+      // Sputtering flameout jitter when an individual engine is damaged (< 65% health)
+      const sideSputter =
+        sideHealthRatio < 0.65
+          ? 1.0 - (0.65 - sideHealthRatio) * 0.55 * (0.5 + 0.5 * Math.sin(time * 47.0 + side * 2.1))
+          : 1.0;
+      const sideGain = sideHealthRatio * sideSputter;
+      const thisPlumeActive = plumesActive && sideHealthRatio > 0.025 && sideGain > 0.04;
+      plume.visible = thisPlumeActive;
+      if (thisPlumeActive) {
         const isInner = Boolean(plume.userData.isInnerCore);
-        const coreZ = isInner ? plumeScaleZ * 0.88 : plumeScaleZ;
-        const coreXY = isInner ? plumeScaleXY * 0.82 : plumeScaleXY;
+        const coreZ = (isInner ? plumeScaleZ * 0.88 : plumeScaleZ) * (0.35 + 0.65 * sideGain);
+        const coreXY = (isInner ? plumeScaleXY * 0.82 : plumeScaleXY) * (0.45 + 0.55 * sideGain);
         plume.scale.set(coreXY, coreXY, coreZ);
         const mat = plume.material as THREE.ShaderMaterial;
         mat.uniforms.uTime.value = time;
-        mat.uniforms.uIntensity.value = isInner ? shaderIntensity * 0.95 : shaderIntensity;
+        mat.uniforms.uIntensity.value = (isInner ? shaderIntensity * 0.95 : shaderIntensity) * sideGain;
         mat.uniforms.uExpansion.value = expansionRatio;
-        mat.uniforms.uShockDiamonds.value = machDiamonds;
+        mat.uniforms.uShockDiamonds.value = machDiamonds * sideHealthRatio;
       }
     }
 
-    // 4. Articulated Variable-Geometry Nozzle Petals (pinch closed on brake/idle, flare open on high thrust/boost)
+    // 4. Articulated Variable-Geometry Nozzle Petals (pinch closed on brake/idle, flare open on high thrust/boost, twitch when damaged)
     const petalFlareAngle = !plumesActive
       ? -0.26
       : boosting
       ? 0.16
       : -0.18 + effectiveSpool * 0.24;
     for (let i = 0; i < nozzlePetals.length; i++) {
-      nozzlePetals[i].mesh.rotation.x = petalFlareAngle;
+      const np = nozzlePetals[i];
+      const sideRatio = np.engineSide < 0 ? portEngineRatio : np.engineSide > 0 ? starboardEngineRatio : 1;
+      const damageTwitch =
+        sideRatio < 0.6 ? Math.sin(time * 38.0 + i * 1.9) * 0.09 * (0.6 - sideRatio) : 0;
+      np.mesh.rotation.x = sideRatio <= 0.03 ? -0.32 : petalFlareAngle + damageTwitch;
     }
 
     // 5. Forward-Facing Retro-Braking Thruster Jets (ignite when Brake or Reverse is active)
@@ -1444,33 +2236,34 @@ export function buildSpaceship(
     }
 
     // 6. Emissive Core & Dynamic PointLight response (balanced to avoid blowing out UnrealBloomPass)
+    const avgEngineRatio = (portEngineRatio + starboardEngineRatio) * 0.5;
     mats.emissiveCore.emissiveIntensity = !plumesActive
-      ? 0.22
-      : boosting
-      ? 1.95
-      : 0.45 + effectiveSpool * 0.95;
+      ? 0.22 * Math.max(0.25, avgEngineRatio)
+      : (boosting ? 1.95 : 0.45 + effectiveSpool * 0.95) * avgEngineRatio;
 
     if (thrusterLight) {
       thrusterLight.intensity = !plumesActive
         ? 0.08
-        : boosting
-        ? 4.8
-        : 0.35 + effectiveSpool * 2.4;
+        : (boosting ? 4.8 : 0.35 + effectiveSpool * 2.4) * avgEngineRatio;
     }
 
-    // 7. Control surface deflection on ailerons
+    // 7. Control surface deflection & Stage 2..4 physical wing deformation on ailerons
     for (const flap of ailerons) {
       const side = (flap.userData.side as number) || 1;
+      const wingDmg = side < 0 ? portWingDmg : starboardWingDmg;
+      const deformTwist = wingDmg > 0.35 ? (wingDmg - 0.35) * 0.48 * side : 0;
+      flap.visible = wingDmg < 0.88; // Detaches at Stage 4 severe wing breakup!
       flap.rotation.x = THREE.MathUtils.clamp(
-        pitchInput * 0.35 + rollInput * side * 0.38,
-        -0.45,
-        0.45
+        pitchInput * 0.35 + rollInput * side * 0.38 + deformTwist,
+        -0.55,
+        0.55
       );
+      flap.rotation.z = deformTwist * 0.65;
     }
 
-    // 8. Rotating ion shroud rings
+    // 8. Rotating ion shroud rings (stutter when power or engines are heavily damaged)
     for (const rotor of rotors) {
-      rotor.rotation.z = time * (boosting ? 4.4 : 0.8 + effectiveSpool * 1.8);
+      rotor.rotation.z = time * (boosting ? 4.4 : 0.8 + effectiveSpool * 1.8) * Math.max(0.15, avgEngineRatio);
     }
   };
 
@@ -1489,6 +2282,9 @@ export function buildSpaceship(
     exhaustPlumes,
     thrusterLight,
     animatedParts: { ailerons, rotors },
+    detachablePartIds: Array.from(detachableMap.keys()),
+    setDetachedParts,
+    cloneDetachablePart,
     updateAnimation,
     dispose,
   };

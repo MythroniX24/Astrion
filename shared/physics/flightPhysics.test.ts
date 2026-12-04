@@ -175,10 +175,10 @@ test('non-inverted yaw & roll: left joystick (yaw > 0) turns nose left (-X) and 
   assert.ok(ccwUp.x < -0.15, `Expected CCW roll (roll > 0) to tilt dorsal up vector left (-X), got up.x=${ccwUp.x}`);
 });
 
-test('Advanced mode obeys Newton 1st Law in vacuum: preserves momentum & velocity trajectory when rotating nose', () => {
+test('Both Assisted and Advanced modes obey Newton 1st & 2nd Laws in vacuum: preserve momentum when rotating nose & add thrust vectorially without redirecting existing drift along ship nose', () => {
   const stats = SHIP_SPECS.vanguard.stats;
-  let assisted = createInitialFlightState([0, 35000, 35000]);
-  let advanced = createInitialFlightState([0, 35000, 35000]);
+  let assisted = createInitialFlightState([0, 85000, 85000]);
+  let advanced = createInitialFlightState([0, 85000, 85000]);
   assisted.velocity = { x: 0, y: 0, z: -240 };
   advanced.velocity = { x: 0, y: 0, z: -240 };
   assisted.speed = 240;
@@ -201,18 +201,45 @@ test('Advanced mode obeys Newton 1st Law in vacuum: preserves momentum & velocit
     );
   }
 
-  // Pure Newton's 1st Law in deep-space vacuum: speed stays essentially constant at 240 m/s!
+  // Pure Newton's 1st Law in deep-space vacuum: BOTH Assisted and Advanced modes preserve unpowered linear momentum
+  // when rotating the ship's nose, never bleeding momentum or bending velocity into the plane's facing direction!
   assert.ok(
     Math.abs(advanced.speed - 240) < 3,
     `Expected Advanced vacuum speed ~240 (Newton 1st Law), got ${advanced.speed.toFixed(1)}`
   );
   assert.ok(
-    advanced.speed > assisted.speed + 60,
-    `Expected Advanced speed (${advanced.speed.toFixed(1)}) > Assisted (${assisted.speed.toFixed(1)}) + 60`
+    Math.abs(assisted.speed - 240) < 3,
+    `Expected Assisted vacuum speed ~240 (Newton 1st Law), got ${assisted.speed.toFixed(1)}`
   );
   assert.ok(
-    advanced.velocity.z < -235,
-    `Expected Advanced mode to preserve -Z travel momentum, got vz=${advanced.velocity.z.toFixed(1)}`
+    advanced.velocity.z < -235 && assisted.velocity.z < -235,
+    `Expected both modes to preserve -Z travel momentum while rotating nose, got adv.vz=${advanced.velocity.z.toFixed(1)}, ass.vz=${assisted.velocity.z.toFixed(1)}`
+  );
+
+  // Now orient ship 90 degrees (+X nose) while drifting at -240 m/s along -Z, and fire forward thrust:
+  // Thrust must add +X velocity while preserving the original -Z momentum (vector addition, not nose redirection)
+  let crossBurn = createInitialFlightState([0, 85000, 85000]);
+  crossBurn.velocity = { x: 0, y: 0, z: -240 };
+  crossBurn.speed = 240;
+  // 90 deg right yaw around Y axis: nose points along +X
+  const s45 = Math.SQRT1_2;
+  crossBurn.quaternion = { x: 0, y: -s45, z: 0, w: s45 };
+  for (let i = 0; i < 20; i++) {
+    crossBurn = stepFlightPhysics(
+      crossBurn,
+      { ...NEUTRAL_INPUT, flightMode: 'advanced', throttle: 1, autoLevel: false },
+      stats,
+      UNIVERSE_PLANETS,
+      1 / 30
+    );
+  }
+  assert.ok(
+    crossBurn.velocity.x > 120,
+    `Expected strong +X acceleration from main engine thrust, got vx=${crossBurn.velocity.x.toFixed(1)}`
+  );
+  assert.ok(
+    crossBurn.velocity.z < -235,
+    `Expected perpendicular -Z momentum to carry untouched during +X burn, got vz=${crossBurn.velocity.z.toFixed(1)}`
   );
 });
 

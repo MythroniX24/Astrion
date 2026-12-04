@@ -6,10 +6,12 @@ import type {
   ShipStats,
 } from '../types/game';
 import {
+  SHIP_INERTIA_TENSORS,
   evaluateLandingGearSuspension,
   stepEulerRotationalDynamics,
   stepSymplecticYoshida4,
 } from './astrodynamicsEngine';
+import { evaluateHullPressureStress } from './planetaryAtmosphere';
 import {
   applyContinuousSurfaceContactFriction,
   computeCrashDamage,
@@ -130,6 +132,46 @@ export interface FlightState {
   lavaThermalHazard?: number;
   /** Multi-strut landing gear suspension compression ratio (0..1) on 3D terrain slopes. */
   gearCompressionRatio?: number;
+  /** Independent Newtonian linear momentum vector p = m * v (tonnes·m/s) */
+  linearMomentum?: Vec3Like;
+  /** Independent Newtonian angular momentum vector L = I * omega in ship body frame */
+  angularMomentum?: Vec3Like;
+  /** Instantaneous net linear acceleration vector a = F_net / m (m/s^2) */
+  linearAcceleration?: Vec3Like;
+  /** Instantaneous net applied force vector F_net (kN-equivalent) */
+  appliedForce?: Vec3Like;
+  /** Instantaneous net applied aerodynamic + control torque vector in body frame */
+  appliedTorque?: Vec3Like;
+  /** Local atmospheric static pressure P(h) in atmospheres (0 in vacuum) */
+  pressureAtm?: number;
+  /** Local atmospheric density rho(h) in kg/m^3 (0 in vacuum) */
+  airDensityKgM3?: number;
+  /** True aerodynamic dynamic pressure q = 0.5 * rho * v_rel^2 in kPa */
+  dynamicPressureKpa?: number;
+  /** Local ambient atmospheric temperature T(h) in Kelvin */
+  ambientTempK?: number;
+  /** Local atmospheric wind velocity vector (m/s) */
+  windVelocity?: Vec3Like;
+  /** Local atmospheric wind speed (m/s) */
+  windSpeedMs?: number;
+  /** Volumetric cloud immersion 0..1 when traversing a planetary cloud deck */
+  cloudImmersion?: number;
+  /** Active cloud layer name when inside clouds */
+  activeCloudLayerName?: string | null;
+  /** Active cloud deck tint hex */
+  activeCloudColor?: string;
+  /** Effective meteorological visibility distance (meters) */
+  visibilityMeters?: number;
+  /** Human-readable planetary atmosphere category */
+  atmosphereCategory?: string;
+  /** Planet-chemistry reentry plasma color hex */
+  plasmaEntryColor?: string;
+  /** Unit vector in ship local body coordinates pointing into oncoming airflow */
+  airflowDirBody?: Vec3Like;
+  /** Hull structural pressure load stress ratio (0..2+; >0.75 warning, >1.0 structural damage) */
+  pressureStress?: number;
+  /** Structural hull pressure damage rate (HP/sec; strictly 0 inside design envelope) */
+  pressureDamagePerSec?: number;
 }
 
 export function createInitialFlightState(
@@ -183,6 +225,26 @@ export function createInitialFlightState(
     },
     cruiseThrottleSlider: 0,
     gearCompressionRatio: 0,
+    linearMomentum: { x: 0, y: 0, z: 0 },
+    angularMomentum: { x: 0, y: 0, z: 0 },
+    linearAcceleration: { x: 0, y: 0, z: 0 },
+    appliedForce: { x: 0, y: 0, z: 0 },
+    appliedTorque: { x: 0, y: 0, z: 0 },
+    pressureAtm: 0,
+    airDensityKgM3: 0,
+    dynamicPressureKpa: 0,
+    ambientTempK: 2.7,
+    windVelocity: { x: 0, y: 0, z: 0 },
+    windSpeedMs: 0,
+    cloudImmersion: 0,
+    activeCloudLayerName: null,
+    activeCloudColor: '#f4f8ff',
+    visibilityMeters: 999999,
+    atmosphereCategory: 'Deep Space Vacuum',
+    plasmaEntryColor: '#ff8c2e',
+    airflowDirBody: { x: 0, y: 0, z: -1 },
+    pressureStress: 0,
+    pressureDamagePerSec: 0,
   };
 }
 
@@ -264,16 +326,22 @@ export function stepFlightPhysics(
   const steerAuthMult = dmg ? dmg.steeringAuthorityMult : 1;
   const stabilizerOk = dmg ? dmg.stabilizerAvailable : true;
   const shipDisabled = dmg ? dmg.disabled : false;
+  const fuelLeakRate = dmg?.fuelLeakRate ?? 0;
+  const powerOutputMult = dmg?.powerOutputMult ?? 1;
+  const engineInstability = dmg?.engineInstability ?? 0;
+  const aeroLiftMult = dmg?.aeroLiftMult ?? 1;
+  const aeroDragPenaltyMult = dmg?.aeroDragPenaltyMult ?? 1;
 
-  // 2. Boost Energy & Active State (cannot boost while holding Brake or when engines disabled!)
+  // 2. Boost Energy & Active State (cannot boost while holding Brake or when engines disabled; fuel leaks drain reserve!)
   const cruiseSlider = shipDisabled ? 0 : clamp(input.cruiseThrottle ?? state.cruiseThrottleSlider ?? 0, 0, 1);
   const rawForwardThrust = shipDisabled ? 0 : clamp(input.throttle, -1, 1);
   const wantsForward = !input.brake && mainThrustMult > 0.05 && (rawForwardThrust > 0.04 || cruiseSlider > 0.04);
   const wantsBoost = input.boost && !input.brake && mainThrustMult > 0.3 && state.boostEnergy > 4 && (wantsForward || state.isBoosting);
   const isBoosting = Boolean(wantsBoost && state.boostEnergy > 1);
+  const boostRegenRate = Math.max(0, 15 * powerOutputMult - fuelLeakRate * 3.2);
   const boostEnergy = isBoosting
-    ? Math.max(0, state.boostEnergy - 24 * clampedDt)
-    : Math.min(100, state.boostEnergy + 15 * clampedDt);
+    ? Math.max(0, state.boostEnergy - (24 + fuelLeakRate * 2.5) * clampedDt)
+    : clamp(state.boostEnergy + (boostRegenRate - fuelLeakRate * 1.8) * clampedDt, 0, 100);
 
   // 3. Evaluate Oleo-Pneumatic Spring-Damper Landing Gear Suspension on Planetary Surfaces
   //    Support force acts radially against planetary gravity so slopes never induce perpetual sideways sliding!
@@ -371,9 +439,15 @@ export function stepFlightPhysics(
     }
   }
 
-  // 4. Advanced Thruster Gas-Dynamics Engine (scaled by modular engine & RCS integrity!)
+  // 4. Advanced Thruster Gas-Dynamics Engine (scaled by modular engine, fuel instability & RCS integrity!)
+  const sputterWave =
+    engineInstability > 0.02
+      ? 1 - engineInstability * 0.26 * (0.5 + 0.5 * Math.sin(elapsedTime * 23.0 + state.position.x * 0.01))
+      : 1;
   const mainForceMag =
-    (stats.mainThrust > 0 ? stats.mainThrust : shipMass * stats.acceleration) * mainThrustMult;
+    (stats.mainThrust > 0 ? stats.mainThrust : shipMass * stats.acceleration) *
+    mainThrustMult *
+    sputterWave;
   const rcsForceMag =
     (stats.rcsThrust > 0 ? stats.rcsThrust : shipMass * stats.acceleration * 0.68) * rcsAuthMult;
 
@@ -429,22 +503,42 @@ export function stepFlightPhysics(
     activeTurn;
 
   if (flightMode === 'assisted' && stabilizerOk && !shipDisabled && !input.brake) {
-    // Lateral drift damper is ALWAYS active in Assisted mode when not manually strafing:
-    // Eliminates sideways sliding even after the pilot reduces throttle to zero or finishes a turn!
+    // True Newtonian Momentum Carry in Vacuum:
+    // - Inside a planetary atmosphere (atmoFactor > 0.01), Assisted RCS + aerodynamics coordinate turns
+    //   and eliminate sideways drift even when throttle is reduced to zero.
+    // - In deep-space vacuum (atmoFactor <= 0.01), turning the ship's nose with throttle off MUST NEVER
+    //   kill or redirect linear momentum into the ship's facing direction! Only apply a subtle optional
+    //   RCS vectoring assist when the pilot is actively firing main thrusters in Assisted mode.
+    const atmoFactor = preGrav.inAtmosphere ? preGrav.atmosphereFactor : 0;
+    const activeMainBurn = thrusterSim.mainSpool > 0.08 && rawForwardThrust > 0.05;
+
     if (Math.abs(input.strafeX) < 0.05) {
-      const latGain = 4.2 + preGrav.atmosphereFactor * 4.5;
-      const lateralCancelForce = clamp(-vRight * shipMass * latGain, -rcsForceMag * 0.95, rcsForceMag * 0.95);
-      forceX += right.x * lateralCancelForce;
-      forceY += right.y * lateralCancelForce;
-      forceZ += right.z * lateralCancelForce;
+      const latGain =
+        atmoFactor > 0.01
+          ? 4.2 + atmoFactor * 4.8
+          : activeMainBurn
+          ? 0.22 * Math.min(1, thrusterSim.mainSpool)
+          : 0;
+      if (latGain > 0) {
+        const lateralCancelForce = clamp(-vRight * shipMass * latGain, -rcsForceMag * 0.95, rcsForceMag * 0.95);
+        forceX += right.x * lateralCancelForce;
+        forceY += right.y * lateralCancelForce;
+        forceZ += right.z * lateralCancelForce;
+      }
     }
-    // Vertical drift damper aligns velocity with pitch attitude during active powered flight or turns,
-    // without artificially cancelling planetary gravity when throttle is cut to zero!
     if (Math.abs(input.strafeY) < 0.05 && pilotTranslatingOrTurning) {
-      const verticalCancelForce = clamp(-vUp * shipMass * 3.4, -rcsForceMag * 0.85, rcsForceMag * 0.85);
-      forceX += up.x * verticalCancelForce;
-      forceY += up.y * verticalCancelForce;
-      forceZ += up.z * verticalCancelForce;
+      const vertGain =
+        atmoFactor > 0.01
+          ? 3.4 * Math.min(1.2, atmoFactor + 0.35)
+          : activeMainBurn
+          ? 0.18 * Math.min(1, thrusterSim.mainSpool)
+          : 0;
+      if (vertGain > 0) {
+        const verticalCancelForce = clamp(-vUp * shipMass * vertGain, -rcsForceMag * 0.85, rcsForceMag * 0.85);
+        forceX += up.x * verticalCancelForce;
+        forceY += up.y * verticalCancelForce;
+        forceZ += up.z * verticalCancelForce;
+      }
     }
   }
 
@@ -468,14 +562,38 @@ export function stepFlightPhysics(
     currentReentryHeat: (state.reentryHeat ?? 0) * 100,
     ambientTempK: preGrav.ambientTempK,
     gasSpecificConstantRatio: preGrav.gasSpecificConstantRatio,
+    airDensityKgM3: preGrav.densityKgM3,
+    adiabaticGamma: preGrav.adiabaticGamma,
   });
 
-  forceX += aeroSim.netAeroForce.x;
-  forceY += aeroSim.netAeroForce.y;
-  forceZ += aeroSim.netAeroForce.z;
+  // Wing & hull structural damage degrades aerodynamic lift and increases parasitic drag in planetary atmospheres
+  forceX +=
+    aeroSim.dragForce.x * aeroDragPenaltyMult +
+    aeroSim.liftForce.x * aeroLiftMult +
+    aeroSim.sideForce.x;
+  forceY +=
+    aeroSim.dragForce.y * aeroDragPenaltyMult +
+    aeroSim.liftForce.y * aeroLiftMult +
+    aeroSim.sideForce.y;
+  forceZ +=
+    aeroSim.dragForce.z * aeroDragPenaltyMult +
+    aeroSim.liftForce.z * aeroLiftMult +
+    aeroSim.sideForce.z;
+
+  // Apply organic in-cloud / storm atmospheric turbulence ONLY when flying aloft inside a real atmosphere
+  if (
+    preGrav.hasAtmosphere &&
+    preGrav.inAtmosphere &&
+    !preGearSuspension.onGround &&
+    preGrav.surfaceAltitude > 28
+  ) {
+    forceX += preGrav.turbulenceAccel.x * shipMass;
+    forceY += preGrav.turbulenceAccel.y * shipMass;
+    forceZ += preGrav.turbulenceAccel.z * shipMass;
+  }
 
   // Apply gentle aerodynamic weathervane pitch/yaw alignment in dense atmosphere
-  if (preGrav.inAtmosphere && preGrav.atmosphereFactor > 0.05) {
+  if (preGrav.hasAtmosphere && preGrav.inAtmosphere && preGrav.atmosphereFactor > 0.05) {
     const pitchOverride = Math.max(0, 1 - Math.abs(input.pitch) * 1.25);
     const yawOverride = Math.max(0, 1 - Math.abs(input.yaw) * 1.25);
     angX += aeroSim.weathervaneAngularAccel.pitch * pitchOverride * clampedDt;
@@ -706,22 +824,44 @@ export function stepFlightPhysics(
     }
   }
 
-  // Structural safety velocity limiter (only caps active thruster push above max structural speed;
-  // unpowered coasting inertia or gravity dive is never artificially damped)
+  // Directional Newtonian thrust exhaust velocity limiter:
+  // Caps ONLY the velocity component along the active thrust axis so thrusting at 90° to an existing
+  // drift vector adds velocity along the new nose direction WITHOUT stealing or rescaling perpendicular momentum!
   let nextSpeed = Math.hypot(nextVel.x, nextVel.y, nextVel.z);
   const maxAllowedSpeed = isBoosting ? stats.boostSpeed : stats.maxSpeed;
 
-  if (nextSpeed > maxAllowedSpeed && activeEnginePush) {
-    const preSpeed = Math.hypot(state.velocity.x, state.velocity.y, state.velocity.z);
-    const capTarget = Math.max(maxAllowedSpeed, preSpeed);
-    if (nextSpeed > capTarget) {
-      const scale = capTarget / nextSpeed;
-      nextVel.x *= scale;
-      nextVel.y *= scale;
-      nextVel.z *= scale;
-      nextSpeed = capTarget;
+  if (activeEnginePush) {
+    const nextVForward =
+      nextVel.x * forward.x + nextVel.y * forward.y + nextVel.z * forward.z;
+    const preVForward =
+      state.velocity.x * forward.x + state.velocity.y * forward.y + state.velocity.z * forward.z;
+    const forwardCap = Math.max(maxAllowedSpeed, preVForward);
+
+    if (thrusterSim.mainSpool > 0.02 && nextVForward > forwardCap) {
+      const excessFwd = nextVForward - forwardCap;
+      nextVel.x -= forward.x * excessFwd;
+      nextVel.y -= forward.y * excessFwd;
+      nextVel.z -= forward.z * excessFwd;
+      nextSpeed = Math.hypot(nextVel.x, nextVel.y, nextVel.z);
       if (rapierWorld) {
         rapierWorld.teleport(nextPos, nextVel, nextQuat, { x: angX, y: angY, z: angZ });
+      }
+    }
+
+    // Multi-axis structural safety ceiling (allows orthogonal momentum vector addition up to sqrt(2) * maxAllowedSpeed)
+    const vectorSafetyLimit = maxAllowedSpeed * 1.42;
+    if (nextSpeed > vectorSafetyLimit) {
+      const preSpeed = Math.hypot(state.velocity.x, state.velocity.y, state.velocity.z);
+      const capTarget = Math.max(vectorSafetyLimit, preSpeed);
+      if (nextSpeed > capTarget) {
+        const scale = capTarget / nextSpeed;
+        nextVel.x *= scale;
+        nextVel.y *= scale;
+        nextVel.z *= scale;
+        nextSpeed = capTarget;
+        if (rapierWorld) {
+          rapierWorld.teleport(nextPos, nextVel, nextQuat, { x: angX, y: angY, z: angZ });
+        }
       }
     }
   }
@@ -746,6 +886,37 @@ export function stepFlightPhysics(
     : thrusterSim.mainSpool > 0
     ? Math.min(1, thrusterSim.mainSpool)
     : -thrusterSim.retroSpool;
+
+  // Evaluate structural hull pressure loading from ambient hydrostatic pressure & aerodynamic dynamic pressure
+  const pressureEval = evaluateHullPressureStress(
+    shipId,
+    postGrav.pressureAtm,
+    aeroSim.dynamicPressureKpa
+  );
+
+  // Explicit Newtonian momentum & applied force/torque states (p = m*v, L = I*omega)
+  const inertia = SHIP_INERTIA_TENSORS[shipId] ?? SHIP_INERTIA_TENSORS.vanguard;
+  const linearMomentum: Vec3Like = {
+    x: nextVel.x * shipMass,
+    y: nextVel.y * shipMass,
+    z: nextVel.z * shipMass,
+  };
+  const angularMomentum: Vec3Like = {
+    x: inertia.Ixx * angX,
+    y: inertia.Iyy * angY,
+    z: inertia.Izz * angZ,
+  };
+  const linearAcceleration: Vec3Like = { x: accelX, y: accelY, z: accelZ };
+  const appliedForce: Vec3Like = {
+    x: accelX * shipMass,
+    y: accelY * shipMass,
+    z: accelZ * shipMass,
+  };
+  const appliedTorque: Vec3Like = {
+    x: aeroSim.aeroTorqueBody.x,
+    y: aeroSim.aeroTorqueBody.y,
+    z: aeroSim.aeroTorqueBody.z,
+  };
 
   return {
     position: nextPos,
@@ -787,15 +958,15 @@ export function stepFlightPhysics(
       overallIntensity: normalizedReentryHeat,
       noseStagnationHeat: Math.max(
         aeroSim.structuralHeat.noseStagnationHeat,
-        normalizedReentryHeat * 1.05
+        normalizedReentryHeat * Math.max(0.3, -aeroSim.airflowDirBody.z * 1.05)
       ),
       wingLeadingEdgeHeat: Math.max(
         aeroSim.structuralHeat.wingLeadingEdgeHeat,
-        normalizedReentryHeat * 0.94
+        normalizedReentryHeat * 0.88
       ),
       ventralBellyHeat: Math.max(
         aeroSim.structuralHeat.ventralBellyHeat,
-        normalizedReentryHeat * 0.84
+        normalizedReentryHeat * Math.max(0.25, -aeroSim.airflowDirBody.y * 1.05 + 0.3)
       ),
     },
     cruiseThrottleSlider: thrusterSim.nextCruiseThrottleSlider,
@@ -803,5 +974,25 @@ export function stepFlightPhysics(
     overLava: postGrav.overLava,
     lavaThermalHazard: postGrav.lavaThermalHazard,
     gearCompressionRatio: finalGearCompressionRatio,
+    linearMomentum,
+    angularMomentum,
+    linearAcceleration,
+    appliedForce,
+    appliedTorque,
+    pressureAtm: postGrav.pressureAtm,
+    airDensityKgM3: postGrav.densityKgM3,
+    dynamicPressureKpa: aeroSim.dynamicPressureKpa,
+    ambientTempK: postGrav.ambientTempK,
+    windVelocity: postGrav.windAccel,
+    windSpeedMs: postGrav.windSpeedMs,
+    cloudImmersion: postGrav.cloudImmersion,
+    activeCloudLayerName: postGrav.activeCloudLayerName,
+    activeCloudColor: postGrav.activeCloudColor,
+    visibilityMeters: postGrav.visibilityMeters,
+    atmosphereCategory: postGrav.atmosphereCategory,
+    plasmaEntryColor: postGrav.plasmaEntryColor,
+    airflowDirBody: aeroSim.airflowDirBody,
+    pressureStress: pressureEval.stressRatio,
+    pressureDamagePerSec: pressureEval.structuralDamagePerSec,
   };
 }

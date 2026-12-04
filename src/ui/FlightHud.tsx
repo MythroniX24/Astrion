@@ -7,18 +7,16 @@ interface FlightHudProps {
   profile: PilotProfileData;
   muted: boolean;
   showTouch: boolean;
+  isShipDamaged: boolean;
   onOpenHangar: () => void;
   onOpenSettings: () => void;
+  onOpenRepair: () => void;
   onToggleMute: () => void;
   onPause: () => void;
-  onToggleAutoLevel: () => void;
   onToggleFlightMode: () => void;
   onToggleRadarRange: () => void;
   onTriggerShieldSurge: () => void;
   onCycleMode: () => void;
-  onFieldRepair: () => void;
-  onEmergencyStabilize: () => void;
-  onEmergencyTow: () => void;
 }
 
 function formatDistance(meters: number): string {
@@ -87,18 +85,16 @@ export const FlightHud: React.FC<FlightHudProps> = ({
   profile,
   muted,
   showTouch,
+  isShipDamaged,
   onOpenHangar,
   onOpenSettings,
+  onOpenRepair,
   onToggleMute,
   onPause,
-  onToggleAutoLevel,
   onToggleFlightMode,
   onToggleRadarRange,
   onTriggerShieldSurge,
   onCycleMode,
-  onFieldRepair,
-  onEmergencyStabilize,
-  onEmergencyTow,
 }) => {
   const hullPct = Math.max(0, Math.min(100, Math.round((hud.hull / Math.max(1, hud.maxHull)) * 100)));
   const shieldPct = Math.max(
@@ -357,6 +353,12 @@ export const FlightHud: React.FC<FlightHudProps> = ({
           {hud.nearestPlanet?.overLava && (
             <div className="animate-critical-pulse hud-stroke mt-1 whitespace-nowrap text-center font-display text-[10px] font-extrabold tracking-[0.2em] text-orange-400 uppercase sm:text-xs">
               VOLCANIC LAVA THERMAL HAZARD · ASCEND
+            </div>
+          )}
+
+          {(hud.pressureStress ?? 0) > 0.75 && (
+            <div className="animate-critical-pulse hud-stroke mt-1 whitespace-nowrap text-center font-display text-[10px] font-extrabold tracking-[0.2em] text-rose-300 uppercase sm:text-xs">
+              EXTREME ATMOSPHERIC PRESSURE · {Math.round((hud.pressureStress ?? 0) * 100)}% LOAD
             </div>
           )}
         </div>
@@ -720,7 +722,7 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                 onClick={blurAndCall(onOpenHangar)}
                 title="Open Planetary Navigation & Hangar (H)"
                 aria-label={`Nearest planet ${hud.nearestPlanet.name}, open Planetary Navigation`}
-                className="hud-stroke sci-btn pointer-events-auto hidden min-w-[155px] cursor-pointer flex-col pt-0.5 text-left sm:flex"
+                className="hud-stroke sci-btn pointer-events-auto hidden min-w-[168px] cursor-pointer flex-col border border-[#00e5ff]/40 bg-[#041022]/82 px-2.5 py-1.5 text-left sm:flex"
               >
                 <div className="flex items-center gap-2">
                   <svg width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="#ffffff" strokeWidth="1.6" className="shrink-0 sci-glow">
@@ -797,6 +799,21 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                       : 'ORBITAL SPACE'}
                   </span>
                 </div>
+
+                {(hud.nearestPlanet.inAtmosphere ||
+                  hud.nearestPlanet.atmosphereCategory === 'Airless Vacuum') && (
+                  <div className="mt-0.5 pl-6 font-mono-num text-[10px] font-semibold tracking-[0.08em] text-sky-200/90 uppercase">
+                    {hud.nearestPlanet.inAtmosphere
+                      ? `${(hud.nearestPlanet.pressureAtm ?? 0).toFixed(2)} ATM · Q ${Math.round(hud.nearestPlanet.dynamicPressureKpa ?? 0)} kPa${
+                          hud.nearestPlanet.activeCloudLayerName
+                            ? ` · ${hud.nearestPlanet.activeCloudLayerName}`
+                            : (hud.nearestPlanet.windSpeedMs ?? 0) >= 3
+                            ? ` · WIND ${Math.round(hud.nearestPlanet.windSpeedMs ?? 0)} M/S`
+                            : ''
+                        }`
+                      : 'AIRLESS VACUUM · 0.00 ATM'}
+                  </div>
+                )}
               </button>
             )}
 
@@ -840,111 +857,6 @@ export const FlightHud: React.FC<FlightHudProps> = ({
               </button>
             )}
           </div>
-
-          {/* =================================================================
-              MODULAR SPACECRAFT DAMAGE DIAGNOSTICS & FIELD RECOVERY STRIP
-              Appears cleanly under the top-left cluster when any module is damaged
-          ================================================================== */}
-          {hud.shipDamage && hud.shipDamage.overallLevel !== 'NOMINAL' && (
-            <div
-              data-testid="modular-damage-hud"
-              data-damage-level={hud.shipDamage.overallLevel}
-              className="pointer-events-auto mt-2 flex max-w-[440px] flex-col gap-1.5 border border-amber-400/75 bg-[#061022]/90 px-2.5 py-2 shadow-lg"
-            >
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <div className="flex items-center gap-1.5">
-                  <span
-                    className={`inline-block h-2 w-2 rounded-full ${
-                      hud.shipDamage.disabled
-                        ? 'animate-ping bg-rose-500'
-                        : hud.shipDamage.overallLevel === 'CRITICAL' ||
-                          hud.shipDamage.overallLevel === 'SEVERE'
-                        ? 'bg-rose-400'
-                        : 'bg-amber-400'
-                    }`}
-                  />
-                  <span className="font-display text-[10px] font-extrabold tracking-[0.14em] text-white uppercase sm:text-[11px]">
-                    {hud.shipDamage.disabled
-                      ? 'SHIP SYSTEMS DISABLED · ADRIFT'
-                      : `DAMAGE · ${hud.shipDamage.overallLevel} (THR ${hud.shipDamage.mainThrustPct}% · RCS ${hud.shipDamage.rcsAuthorityPct}%)`}
-                  </span>
-                </div>
-
-                {hud.shipDamage.stationRepairActive && (
-                  <span className="font-mono-num text-[9px] font-bold tracking-wider text-emerald-300 uppercase">
-                    STATION REPAIRING...
-                  </span>
-                )}
-              </div>
-
-              {/* 6 Key Spacecraft Subsystem Health Badges */}
-              <div className="grid grid-cols-6 gap-1 font-mono-num text-[9px] font-bold">
-                {(
-                  [
-                    { label: 'HULL', val: hud.shipDamage.modules.hull },
-                    { label: 'ENG', val: hud.shipDamage.modules.mainEngines },
-                    { label: 'RCS', val: hud.shipDamage.modules.rcsThrusters },
-                    { label: 'STB', val: hud.shipDamage.modules.stabilizer },
-                    { label: 'FCTL', val: hud.shipDamage.modules.flightControl },
-                    { label: 'GEAR', val: hud.shipDamage.modules.landingGear },
-                  ] as const
-                ).map((m) => (
-                  <div
-                    key={m.label}
-                    className={`flex flex-col items-center border px-1 py-0.5 ${
-                      m.val <= 25
-                        ? 'border-rose-500/80 bg-rose-950/60 text-rose-200'
-                        : m.val <= 65
-                        ? 'border-amber-400/70 bg-amber-950/45 text-amber-200'
-                        : 'border-sky-500/40 bg-slate-900/70 text-emerald-300'
-                    }`}
-                  >
-                    <span>{m.label}</span>
-                    <span>{m.val}%</span>
-                  </div>
-                ))}
-              </div>
-
-              {/* Non-Forced Field Recovery Actions (Field Repair [X], Gyro Stabilize, Optional Tow) */}
-              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
-                <button
-                  type="button"
-                  data-testid="field-repair-btn"
-                  disabled={!hud.shipDamage.canFieldRepair}
-                  onClick={blurAndCall(onFieldRepair)}
-                  className={`cursor-pointer border px-2 py-0.5 font-display text-[10px] font-extrabold tracking-wider uppercase transition-colors ${
-                    hud.shipDamage.canFieldRepair
-                      ? 'border-emerald-400 bg-emerald-500/25 text-emerald-200 hover:bg-emerald-400/35'
-                      : 'cursor-not-allowed border-slate-700 bg-slate-900/60 text-slate-400'
-                  }`}
-                >
-                  {hud.shipDamage.canFieldRepair
-                    ? 'Field Repair [X]'
-                    : `Repair Cooldown (${hud.shipDamage.fieldRepairCooldownSec}s)`}
-                </button>
-
-                <button
-                  type="button"
-                  data-testid="emergency-stabilize-btn"
-                  onClick={blurAndCall(onEmergencyStabilize)}
-                  className="cursor-pointer border border-sky-400/75 bg-sky-500/20 px-2 py-0.5 font-display text-[10px] font-bold tracking-wider text-sky-200 uppercase hover:bg-sky-400/30"
-                >
-                  Stabilize Spin
-                </button>
-
-                {hud.shipDamage.disabled && (
-                  <button
-                    type="button"
-                    data-testid="emergency-tow-btn"
-                    onClick={blurAndCall(onEmergencyTow)}
-                    className="cursor-pointer border border-amber-400 bg-amber-500/25 px-2 py-0.5 font-display text-[10px] font-extrabold tracking-wider text-amber-200 uppercase hover:bg-amber-400/35"
-                  >
-                    Tow to Citadel
-                  </button>
-                )}
-              </div>
-            </div>
-          )}
         </div>
 
         {/* ===================================================================
@@ -1151,20 +1063,36 @@ export const FlightHud: React.FC<FlightHudProps> = ({
                   {hud.flightMode === 'advanced' ? 'ADV' : 'AST'}
                 </button>
 
-                {/* Auto-Level toggle badge when touch controls are hidden */}
+                {/* Repair Bay quick button when touch controls are hidden */}
                 {!showTouch && (
                   <>
                     <span className="hidden h-4 w-px bg-[#00e5ff]/45 md:inline-block" />
                     <button
                       type="button"
                       tabIndex={-1}
-                      onClick={blurAndCall(onToggleAutoLevel)}
-                      title="Toggle Auto-Level Assist (L)"
-                      className={`pointer-events-auto hidden cursor-pointer font-display text-[11px] font-bold tracking-wider uppercase transition-colors md:inline-block ${
-                        hud.autoLevel ? 'text-[#22f088]' : 'text-slate-400 hover:text-white'
+                      data-testid="hud-bar-repair-btn"
+                      data-damaged={isShipDamaged ? 'true' : 'false'}
+                      onClick={blurAndCall(onOpenRepair)}
+                      title={isShipDamaged ? 'Ship Damaged — Open Repair Bay' : 'Open Repair Bay'}
+                      className={`pointer-events-auto hidden cursor-pointer items-center gap-1 font-display text-[11px] font-extrabold tracking-wider uppercase transition-colors md:inline-flex ${
+                        isShipDamaged
+                          ? 'animate-critical-pulse text-[#ff385c] hover:text-[#ff7890]'
+                          : 'text-[#7ef8ff] hover:text-white'
                       }`}
                     >
-                      LVL {hud.autoLevel ? 'ON' : 'OFF'}
+                      <svg
+                        width="12"
+                        height="12"
+                        viewBox="0 0 24 24"
+                        fill="none"
+                        stroke="currentColor"
+                        strokeWidth="2.3"
+                        strokeLinecap="round"
+                        strokeLinejoin="round"
+                      >
+                        <path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z" />
+                      </svg>
+                      <span>REPAIR</span>
                     </button>
                   </>
                 )}

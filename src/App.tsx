@@ -32,6 +32,7 @@ import { ErrorBoundary } from './ui/ErrorBoundary';
 import { FlightHud } from './ui/FlightHud';
 import { HangarModal } from './ui/HangarModal';
 import { MobileTouchControls } from './ui/MobileTouchControls';
+import { RepairModal } from './ui/RepairModal';
 import { SettingsModal } from './ui/SettingsModal';
 import { StatusModal } from './ui/StatusModal';
 import { TitleOverlay } from './ui/TitleOverlay';
@@ -146,7 +147,7 @@ function AstrionShell() {
   const [profile, setProfile] = useState<PilotProfileData>(loadLocalProfile);
   const [settings, setSettings] = useState<GameSettings>(loadLocalSettings);
   const [authUser, setAuthUser] = useState<User | null>(null);
-  const [activeModal, setActiveModal] = useState<'none' | 'hangar' | 'settings'>('none');
+  const [activeModal, setActiveModal] = useState<'none' | 'hangar' | 'settings' | 'repair'>('none');
   const [isTouchDevice, setIsTouchDevice] = useState(false);
   const [isFullscreen, setIsFullscreen] = useState(false);
   const [isMobilePortrait, setIsMobilePortrait] = useState(false);
@@ -286,12 +287,20 @@ function AstrionShell() {
           setTurn: (yaw: number, pitch?: number, boost?: boolean, durationSec?: number) => void;
           setFire: (active: boolean) => void;
           setShip: (shipId: ShipId) => void;
-          triggerCrashTest: (impactSpeed?: number, glancing?: boolean) => void;
+          setFlightMode: (mode: 'assisted' | 'advanced') => void;
+          triggerCrashTest: (
+            impactSpeed?: number,
+            glancing?: boolean,
+            zone?: 'nose' | 'belly' | 'dorsal' | 'aft' | 'port' | 'starboard'
+          ) => void;
+          repairComponent: (moduleId: import('../shared/types/game').ShipModuleId) => boolean;
           triggerFieldRepair: () => boolean;
           triggerEmergencyTow: () => void;
           loadSystem: (seed: number) => PlanetarySystemConfig;
           warpToPlanet: (planetId: string) => void;
           landOnPlanetSurface: (planetId: string) => void;
+          enterCloudLayer: (planetId: string) => void;
+          enterReentryDive: (planetId: string, speed?: number, aoaPitchDeg?: number) => void;
           stepPhysics: (frames?: number, dt?: number) => void;
           getTelemetry: () => ReturnType<AstrionEngine['getTelemetryForTest']>;
         };
@@ -302,8 +311,17 @@ function AstrionShell() {
         engine.setTurnForTest(yaw, pitch, boost, durationSec),
       setFire: (active: boolean) => engine.setFireForTest(active),
       setShip: (shipId: ShipId) => engine.setShipForTest(shipId),
-      triggerCrashTest: (impactSpeed = 72, glancing = false) =>
-        engine.triggerCrashTest(impactSpeed, glancing),
+      setFlightMode: (mode: 'assisted' | 'advanced') => {
+        const next = { ...settingsRef.current, flightMode: mode };
+        setSettings(next);
+        engine.updateSettings(next);
+      },
+      triggerCrashTest: (
+        impactSpeed = 72,
+        glancing = false,
+        zone?: 'nose' | 'belly' | 'dorsal' | 'aft' | 'port' | 'starboard'
+      ) => engine.triggerCrashTest(impactSpeed, glancing, zone),
+      repairComponent: (moduleId) => engine.repairComponent(moduleId),
       triggerFieldRepair: () => engine.triggerFieldRepair(),
       triggerEmergencyTow: () => engine.triggerEmergencyTow(),
       loadSystem: (seed: number) => {
@@ -313,6 +331,9 @@ function AstrionShell() {
       },
       warpToPlanet: (planetId: string) => engine.warpNearPlanet(planetId),
       landOnPlanetSurface: (planetId: string) => engine.landOnPlanetSurface(planetId),
+      enterCloudLayer: (planetId: string) => engine.enterCloudLayerForTest(planetId),
+      enterReentryDive: (planetId: string, speed = 355, aoaPitchDeg = 18) =>
+        engine.enterReentryDiveForTest(planetId, speed, aoaPitchDeg),
       stepPhysics: (frames = 60, dt = 1 / 30) => engine.stepPhysicsForTest(frames, dt),
       getTelemetry: () => engine.getTelemetryForTest(),
     };
@@ -333,7 +354,7 @@ function AstrionShell() {
 
   // Modal helpers (pause simulation cleanly when opening overlay during active flight)
   const openModal = useCallback(
-    (which: 'hangar' | 'settings') => {
+    (which: 'hangar' | 'settings' | 'repair') => {
       if (activeModal === 'none') {
         phaseBeforeModalRef.current = phase;
         if (phase === 'playing') {
@@ -386,10 +407,6 @@ function AstrionShell() {
 
   const handleToggleMute = useCallback(() => {
     handleUpdateSettings({ ...settingsRef.current, muted: !settingsRef.current.muted });
-  }, [handleUpdateSettings]);
-
-  const handleToggleAutoLevel = useCallback(() => {
-    handleUpdateSettings({ ...settingsRef.current, autoLevel: !settingsRef.current.autoLevel });
   }, [handleUpdateSettings]);
 
   const handleToggleFlightMode = useCallback(() => {
@@ -551,6 +568,13 @@ function AstrionShell() {
     (settings.showTouchControls === 'always' ||
       (settings.showTouchControls === 'auto' && isTouchDevice));
 
+  const isShipDamaged =
+    hud.hull < hud.maxHull - 0.5 ||
+    (hud.shipDamage != null &&
+      (hud.shipDamage.overallLevel !== 'NOMINAL' ||
+        hud.shipDamage.structuralIntegrityPct < 99 ||
+        Object.values(hud.shipDamage.modules).some((hp) => hp < 99)));
+
   return (
     <main className="relative h-screen w-screen overflow-hidden bg-[#04070f] select-none">
       {/* Persistent Full-Viewport WebGL2 3D Canvas */}
@@ -581,18 +605,16 @@ function AstrionShell() {
           profile={profile}
           muted={settings.muted}
           showTouch={showTouch}
+          isShipDamaged={isShipDamaged}
           onOpenHangar={() => openModal('hangar')}
           onOpenSettings={() => openModal('settings')}
+          onOpenRepair={() => openModal('repair')}
           onToggleMute={handleToggleMute}
           onPause={() => engineRef.current?.setPhase('paused')}
-          onToggleAutoLevel={handleToggleAutoLevel}
           onToggleFlightMode={handleToggleFlightMode}
           onToggleRadarRange={() => engineRef.current?.toggleRadarRange()}
           onTriggerShieldSurge={() => engineRef.current?.triggerShieldCapacitor()}
           onCycleMode={handleCycleMode}
-          onFieldRepair={() => engineRef.current?.triggerFieldRepair()}
-          onEmergencyStabilize={() => engineRef.current?.triggerEmergencyStabilize()}
-          onEmergencyTow={() => engineRef.current?.triggerEmergencyTow()}
         />
       )}
 
@@ -600,13 +622,13 @@ function AstrionShell() {
       {showTouch && engineRef.current && (
         <MobileTouchControls
           touchInput={engineRef.current.touchInput}
-          autoLevel={hud.autoLevel}
+          isShipDamaged={isShipDamaged}
           isBoosting={hud.isBoosting}
           weaponHeat={hud.weaponHeat}
           surfaceWarning={hud.surfaceWarning}
           hullPct={Math.max(0, Math.min(100, Math.round((hud.hull / Math.max(1, hud.maxHull)) * 100)))}
           targetThrottle={hud.targetThrottle}
-          onToggleAutoLevel={handleToggleAutoLevel}
+          onOpenRepair={() => openModal('repair')}
         />
       )}
 
@@ -688,6 +710,19 @@ function AstrionShell() {
           isFullscreen={isFullscreen}
           onToggleFullscreen={handleToggleFullscreen}
           onChange={handleUpdateSettings}
+          onClose={closeModal}
+        />
+      )}
+
+      {/* Spacecraft Repair Bay Screen */}
+      {activeModal === 'repair' && (
+        <RepairModal
+          hud={hud}
+          onRepairComponent={(mod) => engineRef.current?.repairComponent(mod)}
+          onRepairFull={() => engineRef.current?.repairFullShip()}
+          onFieldRepair={() => engineRef.current?.triggerFieldRepair()}
+          onEmergencyStabilize={() => engineRef.current?.triggerEmergencyStabilize()}
+          onEmergencyTow={() => engineRef.current?.triggerEmergencyTow()}
           onClose={closeModal}
         />
       )}

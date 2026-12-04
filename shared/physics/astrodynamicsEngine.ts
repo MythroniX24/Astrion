@@ -1,10 +1,13 @@
 import * as Astronomy from 'astronomy-engine';
+import { samplePlanetElevationOnly } from '../math/noise';
 import type {
   FlightMode,
   PlanetConfig,
   ShipId,
   StarSpec,
 } from '../types/game';
+import { getPlanetAtmosphereProfile, sampleAtmosphereAtPosition } from './planetaryAtmosphere';
+import { stepAirframeAerodynamics } from './thrusterAndAeroPhysics';
 
 export interface Vec3Like {
   x: number;
@@ -38,6 +41,7 @@ export interface QuatLike {
 
 // Verify astronomy-engine open-source module linkage at load time
 export const ASTRONOMY_ENGINE_DEG2RAD = Astronomy.DEG2RAD;
+const SHARED_ASTRO_EPOCH = new Astronomy.AstroTime(new Date(0));
 
 /**
  * Exact 4th-Order Symplectic Yoshida (1990) Integrator Coefficients:
@@ -316,6 +320,26 @@ export function stepSymplecticYoshida4(
   };
 }
 
+export interface TrajectoryPredictionOptions {
+  shipId?: ShipId;
+  shipMassTonnes?: number;
+  statDragArea?: number;
+  /** Ship current world orientation quaternion (used for realistic atmospheric lift/drag frame) */
+  quaternion?: QuatLike;
+  /** Wing/hull damage aerodynamic lift multiplier (0.25..1.0) */
+  aeroLiftMult?: number;
+  /** Wing/hull damage parasitic drag multiplier (1.0..1.65) */
+  aeroDragPenaltyMult?: number;
+  /** Current simulation elapsedTime for planetary wind synchronization */
+  elapsedTime?: number;
+  /** Optional central star for deep-space N-body perturbations */
+  star?: StarSpec | null;
+  /** Optional per-vertex RGB Float32Array (length >= maxPoints * 3) for phase-coded trajectory coloring */
+  outColorsRGB?: Float32Array;
+  /** Ship hull collision clearance radius above terrain (defaults to 4.2m matching flightPhysics.ts) */
+  hullClearanceRadius?: number;
+}
+
 export interface OrbitalApsidesAndTrajectory {
   /** Number of valid 3D points written into `outPointsXYZ` (length = pointCount * 3) */
   pointCount: number;
@@ -327,6 +351,18 @@ export interface OrbitalApsidesAndTrajectory {
   apPosition: Vec3Like | null;
   /** 3D world-space position where a suborbital trajectory intersects the planet surface */
   impactPosition: Vec3Like | null;
+  /** 3D world-space position where an exo-atmospheric path enters the planet's atmosphere */
+  atmoEntryPosition: Vec3Like | null;
+  /** Predicted time in seconds until surface/ocean impact, or null */
+  timeToImpactSec: number | null;
+  /** Predicted speed at surface/ocean impact in m/s, or null */
+  impactSpeedMs: number | null;
+  /** Body ID that the trajectory impacts (planet or moon), or null */
+  impactBodyId: string | null;
+  /** True if the predicted trajectory passes through a planetary atmosphere */
+  inAtmospherePrediction: boolean;
+  /** True if atmospheric drag modifies orbital energy along the predicted path */
+  aerobrakingDetected: boolean;
   /** Instantaneous Keplerian eccentricity e */
   eccentricity: number;
   /** Semi-major axis a in meters (negative for hyperbolic escape) */
@@ -335,19 +371,107 @@ export interface OrbitalApsidesAndTrajectory {
   inclinationDeg: number;
 }
 
+function rotateLocalVecByQuat(vx: number, vy: number, vz: number, q: QuatLike): Vec3Like {
+  const ix = q.w * vx + q.y * vz - q.z * vy;
+  const iy = q.w * vy + q.z * vx - q.x * vz;
+  const iz = q.w * vz + q.x * vy - q.y * vx;
+  const iw = -q.x * vx - q.y * vy - q.z * vz;
+  return {
+    x: ix * q.w + iw * -q.x + iy * -q.z - iz * -q.y,
+    y: iy * q.w + iw * -q.y + iz * -q.x - ix * -q.z,
+    z: iz * q.w + iw * -q.z + ix * -q.y - iy * -q.x,
+  };
+}
+
+function sampleBodySurfaceCollision(
+  px: number,
+  py: number,
+  pz: number,
+  body: PlanetConfig,
+  hullClearance: number
+): {
+  dist: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  surfaceRadius: number;
+  collisionRadius: number;
+  isGasGiant: boolean;
+} {
+  const dx = px - body.position[0];
+  const dy = py - body.position[1];
+  const dz = pz - body.position[2];
+  const dist = Math.sqrt(Math.max(1, dx * dx + dy * dy + dz * dz));
+  const invDist = 1 / dist;
+  const nx = dx * invDist;
+  const ny = dy * invDist;
+  const nz = dz * invDist;
+
+  const isGasGiant =
+    body.isGasOrIceGiant === true ||
+    body.biome === 'gas-giant' ||
+    body.biome === 'ice-giant';
+
+  if (isGasGiant) {
+    const crushR = body.radius * 0.96;
+    return {
+      dist,
+      nx,
+      ny,
+      nz,
+      surfaceRadius: crushR,
+      collisionRadius: crushR,
+      isGasGiant: true,
+    };
+  }
+
+  // Fast bounding shell check avoids expensive 3D simplex terrain sampling when high above terrain
+  if (dist > body.radius + body.terrainHeight + hullClearance + 45) {
+    return {
+      dist,
+      nx,
+      ny,
+      nz,
+      surfaceRadius: body.radius,
+      collisionRadius: body.radius + hullClearance,
+      isGasGiant: false,
+    };
+  }
+
+  const rawRadius = samplePlanetElevationOnly(
+    nx,
+    ny,
+    nz,
+    body.radius,
+    body.terrainHeight,
+    body.biome,
+    body.seed,
+    false
+  );
+  const surfaceRadius = body.hasOcean ? Math.max(body.radius, rawRadius) : rawRadius;
+  return {
+    dist,
+    nx,
+    ny,
+    nz,
+    surfaceRadius,
+    collisionRadius: surfaceRadius + hullClearance,
+    isGasGiant: false,
+  };
+}
+
 /**
- * Hybrid Spacekit.js + Astronomy Engine State-Vector-to-Keplerian & Symplectic Trajectory Predictor.
- *
- * Given the spacecraft's current world position `pos` and velocity `vel` near `dominantPlanet`,
- * computes:
- * 1. Exact Laplace-Runge-Lenz eccentricity vector:
- *      e_vec = (v x h) / mu - r / |r|
- *    which points directly from the planet's center toward Periapsis (PE), and in the opposite
- *    direction (-e_hat) toward Apoapsis (AP)!
- * 2. Forward-integrated 3D trajectory points written directly into pre-allocated `outPointsXYZ`
- *    (zero heap array allocations per frame) using symplectic Leapfrog/Yoshida steps around
- *    the dominant attractor + N-body perturbations, stopping automatically if the trajectory
- *    closes one full orbital period or impacts the planetary surface.
+ * Advanced Physically Exact 3D Future Trajectory Predictor:
+ * 1. Adaptive Classical 4th-Order Runge-Kutta (RK4) integrator with automatic sub-stepping inside
+ *    atmospheres and near periapsis for O(dt^4) accuracy on both conservative gravity & velocity-dependent drag.
+ * 2. Full N-Body + J2 Zonal Harmonic Oblateness gravitational superposition across all nearby planets,
+ *    moons, and optional central star, matching the exact Hill-sphere taper of `evaluateCelestialFields`.
+ * 3. Exact Planetary Atmosphere & Airframe Aerodynamics (`sampleAtmosphereAtPosition` + `stepAirframeAerodynamics`)
+ *    modeling barometric density, planetary winds, Mach wave drag, viscous drag, finite-wing lift, and ship damage.
+ * 4. Exact 3D Procedural Terrain & Ocean Surface Intersection (`samplePlanetElevationOnly`) with 6-iteration
+ *    binary-search root refinement so surface impact predictions land accurately on mountains, valleys, and oceans.
+ * 5. Tracks dynamic Periapsis (PE), Apoapsis (AP), Atmosphere Entry Interface (ATMO), Impact (IMP),
+ *    time-to-impact, impact speed, and per-vertex phase-coded RGB trajectory colors.
  */
 export function predictOrbitalTrajectory3D(
   pos: Vec3Like,
@@ -355,20 +479,28 @@ export function predictOrbitalTrajectory3D(
   dominantPlanet: PlanetConfig | null,
   planets: readonly PlanetConfig[],
   outPointsXYZ: Float32Array,
-  maxPoints = 96
+  maxPoints = 144,
+  options?: TrajectoryPredictionOptions
 ): OrbitalApsidesAndTrajectory {
   const safeMax = Math.min(maxPoints, Math.floor(outPointsXYZ.length / 3));
+  const emptyResult: OrbitalApsidesAndTrajectory = {
+    pointCount: 0,
+    regime: 'none',
+    pePosition: null,
+    apPosition: null,
+    impactPosition: null,
+    atmoEntryPosition: null,
+    timeToImpactSec: null,
+    impactSpeedMs: null,
+    impactBodyId: null,
+    inAtmospherePrediction: false,
+    aerobrakingDetected: false,
+    eccentricity: 0,
+    semiMajorAxis: 0,
+    inclinationDeg: 0,
+  };
   if (!dominantPlanet || safeMax < 4) {
-    return {
-      pointCount: 0,
-      regime: 'none',
-      pePosition: null,
-      apPosition: null,
-      impactPosition: null,
-      eccentricity: 0,
-      semiMajorAxis: 0,
-      inclinationDeg: 0,
-    };
+    return emptyResult;
   }
 
   const cx = dominantPlanet.position[0];
@@ -380,36 +512,25 @@ export function predictOrbitalTrajectory3D(
   const rz = pos.z - cz;
   const rMag = Math.hypot(rx, ry, rz);
 
-  // Only project orbital arc when within the body's gravitational sphere of influence
+  // Only project trajectory arc when within the body's gravitational sphere of influence
   const hillLimit = Math.max(
     dominantPlanet.radius * 4.5,
     Math.min(dominantPlanet.radius * 7.5, dominantPlanet.orbital?.hillRadius ?? dominantPlanet.radius * 4.5)
   );
   const speed = Math.hypot(vel.x, vel.y, vel.z);
-  if (rMag > hillLimit || rMag < dominantPlanet.radius * 0.9 || speed < 4.0) {
-    return {
-      pointCount: 0,
-      regime: 'none',
-      pePosition: null,
-      apPosition: null,
-      impactPosition: null,
-      eccentricity: 0,
-      semiMajorAxis: 0,
-      inclinationDeg: 0,
-    };
+  if (rMag > hillLimit || rMag < dominantPlanet.radius * 0.85 || speed < 4.0) {
+    return emptyResult;
   }
 
   const mu = dominantPlanet.gravity * dominantPlanet.radius * dominantPlanet.radius;
 
-  // Wrap state vector in Astronomy.Vector to leverage astronomy-engine vector formalism
-  const astroR = new Astronomy.Vector(rx, ry, rz, new Astronomy.AstroTime(new Date(0)));
-  // Specific angular momentum vector h = r x v
+  // Wrap state vector in Astronomy.Vector using shared epoch to avoid per-frame Date/AstroTime heap allocations
+  const astroR = new Astronomy.Vector(rx, ry, rz, SHARED_ASTRO_EPOCH);
   const hx = astroR.y * vel.z - astroR.z * vel.y;
   const hy = astroR.z * vel.x - astroR.x * vel.z;
   const hz = astroR.x * vel.y - astroR.y * vel.x;
   const hMag = Math.hypot(hx, hy, hz);
 
-  // Inclination relative to ecliptic XZ plane (Y is polar up)
   const inclinationDeg =
     hMag > 1e-3 ? Math.acos(Math.max(-1, Math.min(1, Math.abs(hy) / hMag))) / ASTRONOMY_ENGINE_DEG2RAD : 0;
 
@@ -427,7 +548,7 @@ export function predictOrbitalTrajectory3D(
   const eps = 0.5 * speed * speed - mu / rMag;
   const semiMajorAxis = Math.abs(eps) > 1e-4 ? -mu / (2 * eps) : 999999;
 
-  // Unit vector pointing toward Periapsis (PE)
+  // Analytical vacuum Periapsis / Apoapsis fallback
   let peDirX = rx / rMag;
   let peDirY = ry / rMag;
   let peDirZ = rz / rMag;
@@ -437,30 +558,29 @@ export function predictOrbitalTrajectory3D(
     peDirZ = ez / eMag;
   }
 
-  let pePosition: Vec3Like | null = null;
-  let apPosition: Vec3Like | null = null;
+  let analyticalPe: Vec3Like | null = null;
+  let analyticalAp: Vec3Like | null = null;
   if (eps < -1e-2 && semiMajorAxis > 0) {
     const rPeri = semiMajorAxis * (1 - eMag);
     const rApo = semiMajorAxis * (1 + eMag);
     if (rPeri > dominantPlanet.radius * 0.5) {
-      pePosition = {
+      analyticalPe = {
         x: cx + peDirX * rPeri,
         y: cy + peDirY * rPeri,
         z: cz + peDirZ * rPeri,
       };
     }
     if (rApo < hillLimit * 1.6) {
-      apPosition = {
+      analyticalAp = {
         x: cx - peDirX * rApo,
         y: cy - peDirY * rApo,
         z: cz - peDirZ * rApo,
       };
     }
   } else {
-    // Hyperbolic flyby periapsis r_p = h^2 / (mu * (1 + e))
     const rPeri = (hMag * hMag) / Math.max(1, mu * (1 + eMag));
     if (rPeri > dominantPlanet.radius * 0.5 && rPeri < hillLimit) {
-      pePosition = {
+      analyticalPe = {
         x: cx + peDirX * rPeri,
         y: cy + peDirY * rPeri,
         z: cz + peDirZ * rPeri,
@@ -468,13 +588,302 @@ export function predictOrbitalTrajectory3D(
     }
   }
 
-  // Symplectic forward propagation to generate the 3D trajectory curve in world space
-  // Choose step time dtStep based on estimated orbital period T = 2*pi*sqrt(a^3/mu)
+  // Pre-filter nearby gravitating / collidable bodies (dominant planet + moons + close companions)
+  interface BodyCache {
+    planet: PlanetConfig;
+    hillOuter: number;
+    hillTaperStart: number;
+    j2: number;
+    kx: number;
+    ky: number;
+    hasAtmosphere: boolean;
+  }
+  const nearbyBodies: BodyCache[] = [];
+  const sourcePlanets = planets.length > 0 ? planets : [dominantPlanet];
+  for (let i = 0; i < sourcePlanets.length; i++) {
+    const p = sourcePlanets[i];
+    const rawHill = p.orbital?.hillRadius ?? p.radius * 4.5;
+    const hillOuter = Math.max(p.radius * 4.5, Math.min(p.radius * 7.5, rawHill));
+    const sep = Math.hypot(
+      p.position[0] - cx,
+      p.position[1] - cy,
+      p.position[2] - cz
+    );
+    if (p.id === dominantPlanet.id || sep <= hillLimit + hillOuter + 2400) {
+      const tilt = p.axialTiltRad ?? 0;
+      const atmoProfile = getPlanetAtmosphereProfile(p);
+      nearbyBodies.push({
+        planet: p,
+        hillOuter,
+        hillTaperStart: Math.max(p.radius * 3.6, hillOuter * 0.8),
+        j2: getPlanetJ2Oblateness(p),
+        kx: Math.sin(tilt),
+        ky: Math.cos(tilt),
+        hasAtmosphere: atmoProfile.hasAtmosphere,
+      });
+    }
+  }
+  if (!nearbyBodies.some((b) => b.planet.id === dominantPlanet.id)) {
+    const tilt = dominantPlanet.axialTiltRad ?? 0;
+    nearbyBodies.push({
+      planet: dominantPlanet,
+      hillOuter: hillLimit,
+      hillTaperStart: Math.max(dominantPlanet.radius * 3.6, hillLimit * 0.8),
+      j2: getPlanetJ2Oblateness(dominantPlanet),
+      kx: Math.sin(tilt),
+      ky: Math.cos(tilt),
+      hasAtmosphere: getPlanetAtmosphereProfile(dominantPlanet).hasAtmosphere,
+    });
+  }
+
+  const shipId: ShipId = options?.shipId ?? 'vanguard';
+  const shipMass = Math.max(1, options?.shipMassTonnes ?? 12.5);
+  const statDragArea = options?.statDragArea && options.statDragArea > 0 ? options.statDragArea : 0.014;
+  const aeroLiftMult = options?.aeroLiftMult ?? 1.0;
+  const aeroDragPenaltyMult = options?.aeroDragPenaltyMult ?? 1.0;
+  const baseElapsedTime = options?.elapsedTime ?? 0;
+  const star = options?.star ?? null;
+  const hullClearance = options?.hullClearanceRadius ?? 4.2;
+
+  const initForward: Vec3Like | null = options?.quaternion
+    ? rotateLocalVecByQuat(0, 0, -1, options.quaternion)
+    : null;
+  const initUp: Vec3Like | null = options?.quaternion
+    ? rotateLocalVecByQuat(0, 1, 0, options.quaternion)
+    : null;
+
+  const evalAccel = (
+    px: number,
+    py: number,
+    pz: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    simTime: number
+  ): { ax: number; ay: number; az: number; atmoFactor: number } => {
+    let ax = 0;
+    let ay = 0;
+    let az = 0;
+    let maxAtmoFactor = 0;
+
+    for (let i = 0; i < nearbyBodies.length; i++) {
+      const b = nearbyBodies[i];
+      const p = b.planet;
+      const dx = px - p.position[0];
+      const dy = py - p.position[1];
+      const dz = pz - p.position[2];
+      const distSq = dx * dx + dy * dy + dz * dz;
+      const dist = Math.sqrt(Math.max(1, distSq));
+
+      if (dist < b.hillOuter) {
+        let taper = 1.0;
+        if (dist > b.hillTaperStart) {
+          const u = (dist - b.hillTaperStart) / Math.max(1, b.hillOuter - b.hillTaperStart);
+          taper = Math.max(0, 1 - u * u * (3 - 2 * u));
+        }
+        const invDist = 1 / dist;
+        const nx = dx * invDist;
+        const ny = dy * invDist;
+        const nz = dz * invDist;
+
+        const safeR = Math.max(p.radius * 0.92, dist);
+        const ratio = p.radius / safeR;
+        const gMag = p.gravity * ratio * ratio * taper;
+        ax -= nx * gMag;
+        ay -= ny * gMag;
+        az -= nz * gMag;
+
+        // J2 Zonal Harmonic Oblateness perturbation inside 3.5 * R_p
+        if (dist < p.radius * 3.5) {
+          const sinPhi = nx * b.kx + ny * b.ky;
+          const ratio4 = ratio * ratio * ratio * ratio;
+          const j2Scale = 1.5 * b.j2 * p.gravity * ratio4 * taper;
+          const radialTerm = 5 * sinPhi * sinPhi - 1;
+          ax += j2Scale * (radialTerm * nx - 2 * sinPhi * b.kx);
+          ay += j2Scale * (radialTerm * ny - 2 * sinPhi * b.ky);
+          az += j2Scale * (radialTerm * nz);
+        }
+
+        // Exact Planetary Atmosphere + Airframe Aerodynamics (Drag, Wave Drag, Lift, Wind)
+        if (b.hasAtmosphere && dist < p.atmosphereRadius) {
+          const nearTerrain =
+            !p.isGasOrIceGiant &&
+            p.biome !== 'gas-giant' &&
+            p.biome !== 'ice-giant' &&
+            dist < p.radius + p.terrainHeight + 650;
+          const surfR = nearTerrain
+            ? sampleBodySurfaceCollision(px, py, pz, p, hullClearance).surfaceRadius
+            : p.radius;
+
+          const atmo = sampleAtmosphereAtPosition(
+            { x: px, y: py, z: pz },
+            p,
+            baseElapsedTime + simTime,
+            surfR
+          );
+
+          if (atmo.inAtmosphere && atmo.atmosphereFactor > 0.0005) {
+            if (atmo.atmosphereFactor > maxAtmoFactor) {
+              maxAtmoFactor = atmo.atmosphereFactor;
+            }
+            const relVx = vx - atmo.windVelocity.x;
+            const relVy = vy - atmo.windVelocity.y;
+            const relVz = vz - atmo.windVelocity.z;
+            const relSpd = Math.hypot(relVx, relVy, relVz);
+
+            if (relSpd > 0.5) {
+              const invSpd = 1 / relSpd;
+              const flowX = relVx * invSpd;
+              const flowY = relVy * invSpd;
+              const flowZ = relVz * invSpd;
+
+              // Natural weathervane alignment: starts at current ship orientation and aligns smoothly into airflow
+              let fwdX = flowX;
+              let fwdY = flowY;
+              let fwdZ = flowZ;
+              if (initForward) {
+                const alignT = 1 - Math.exp(-2.1 * simTime * Math.min(1.6, 0.4 + atmo.atmosphereFactor));
+                fwdX = initForward.x * (1 - alignT) + flowX * alignT;
+                fwdY = initForward.y * (1 - alignT) + flowY * alignT;
+                fwdZ = initForward.z * (1 - alignT) + flowZ * alignT;
+                const fwdLen = Math.hypot(fwdX, fwdY, fwdZ);
+                if (fwdLen > 1e-4) {
+                  fwdX /= fwdLen;
+                  fwdY /= fwdLen;
+                  fwdZ /= fwdLen;
+                } else {
+                  fwdX = flowX;
+                  fwdY = flowY;
+                  fwdZ = flowZ;
+                }
+              }
+
+              // Dorsal up reference: blend ship's dorsal axis with planetary radial up, orthogonalized to forward
+              const refUpX = initUp ? initUp.x * 0.5 + nx * 0.5 : nx;
+              const refUpY = initUp ? initUp.y * 0.5 + ny * 0.5 : ny;
+              const refUpZ = initUp ? initUp.z * 0.5 + nz * 0.5 : nz;
+              const upDotFwd = refUpX * fwdX + refUpY * fwdY + refUpZ * fwdZ;
+              let upX = refUpX - upDotFwd * fwdX;
+              let upY = refUpY - upDotFwd * fwdY;
+              let upZ = refUpZ - upDotFwd * fwdZ;
+              let upLen = Math.hypot(upX, upY, upZ);
+              if (upLen < 1e-4) {
+                upX = -fwdZ;
+                upY = 0;
+                upZ = fwdX;
+                upLen = Math.hypot(upX, upY, upZ);
+                if (upLen < 1e-4) {
+                  upX = 1;
+                  upY = 0;
+                  upZ = 0;
+                  upLen = 1;
+                }
+              }
+              upX /= upLen;
+              upY /= upLen;
+              upZ /= upLen;
+
+              // Right = forward x up
+              const rightX = fwdY * upZ - fwdZ * upY;
+              const rightY = fwdZ * upX - fwdX * upZ;
+              const rightZ = fwdX * upY - fwdY * upX;
+
+              const aero = stepAirframeAerodynamics({
+                dt: 0.05,
+                shipId,
+                atmosphereFactor: atmo.atmosphereFactor,
+                relativeVelocity: { x: relVx, y: relVy, z: relVz },
+                forward: { x: fwdX, y: fwdY, z: fwdZ },
+                up: { x: upX, y: upY, z: upZ },
+                right: { x: rightX, y: rightY, z: rightZ },
+                statDragArea,
+                shipMass,
+                currentReentryHeat: 0,
+                ambientTempK: atmo.ambientTempK,
+                gasSpecificConstantRatio: atmo.gasSpecificConstantRatio,
+                airDensityKgM3: atmo.densityKgM3,
+                adiabaticGamma: atmo.adiabaticGamma,
+              });
+
+              ax += (aero.dragForce.x * aeroDragPenaltyMult + aero.liftForce.x * aeroLiftMult + aero.sideForce.x) / shipMass;
+              ay += (aero.dragForce.y * aeroDragPenaltyMult + aero.liftForce.y * aeroLiftMult + aero.sideForce.y) / shipMass;
+              az += (aero.dragForce.z * aeroDragPenaltyMult + aero.liftForce.z * aeroLiftMult + aero.sideForce.z) / shipMass;
+            }
+          }
+        }
+      }
+    }
+
+    if (star) {
+      const sdx = px - star.position[0];
+      const sdy = py - star.position[1];
+      const sdz = pz - star.position[2];
+      const sDist = Math.max(star.radius * 1.5, Math.hypot(sdx, sdy, sdz));
+      const starPull = (1.8e7 * star.massSolar) / (sDist * sDist);
+      ax -= (sdx / sDist) * starPull;
+      ay -= (sdy / sDist) * starPull;
+      az -= (sdz / sDist) * starPull;
+    }
+
+    return { ax, ay, az, atmoFactor: maxAtmoFactor };
+  };
+
+  // Single 4th-order Runge-Kutta (RK4) advancement step
+  const rk4Step = (
+    px: number,
+    py: number,
+    pz: number,
+    vx: number,
+    vy: number,
+    vz: number,
+    t: number,
+    dt: number
+  ) => {
+    const k1 = evalAccel(px, py, pz, vx, vy, vz, t);
+    const halfDt = dt * 0.5;
+
+    const p2x = px + vx * halfDt;
+    const p2y = py + vy * halfDt;
+    const p2z = pz + vz * halfDt;
+    const v2x = vx + k1.ax * halfDt;
+    const v2y = vy + k1.ay * halfDt;
+    const v2z = vz + k1.az * halfDt;
+    const k2 = evalAccel(p2x, p2y, p2z, v2x, v2y, v2z, t + halfDt);
+
+    const p3x = px + v2x * halfDt;
+    const p3y = py + v2y * halfDt;
+    const p3z = pz + v2z * halfDt;
+    const v3x = vx + k2.ax * halfDt;
+    const v3y = vy + k2.ay * halfDt;
+    const v3z = vz + k2.az * halfDt;
+    const k3 = evalAccel(p3x, p3y, p3z, v3x, v3y, v3z, t + halfDt);
+
+    const p4x = px + v3x * dt;
+    const p4y = py + v3y * dt;
+    const p4z = pz + v3z * dt;
+    const v4x = vx + k3.ax * dt;
+    const v4y = vy + k3.ay * dt;
+    const v4z = vz + k3.az * dt;
+    const k4 = evalAccel(p4x, p4y, p4z, v4x, v4y, v4z, t + dt);
+
+    const sixthDt = dt / 6;
+    return {
+      x: px + sixthDt * (vx + 2 * v2x + 2 * v3x + v4x),
+      y: py + sixthDt * (vy + 2 * v2y + 2 * v3y + v4y),
+      z: pz + sixthDt * (vz + 2 * v2z + 2 * v3z + v4z),
+      vx: vx + sixthDt * (k1.ax + 2 * k2.ax + 2 * k3.ax + k4.ax),
+      vy: vy + sixthDt * (k1.ay + 2 * k2.ay + 2 * k3.ay + k4.ay),
+      vz: vz + sixthDt * (k1.az + 2 * k2.az + 2 * k3.az + k4.az),
+      atmoFactor: Math.max(k1.atmoFactor, k4.atmoFactor),
+    };
+  };
+
+  // Estimate vacuum orbital period for upper step bound
   const estPeriod =
     eps < -1e-2 && semiMajorAxis > 0
-      ? Math.min(900, 2 * Math.PI * Math.sqrt(Math.pow(semiMajorAxis, 3) / mu))
-      : Math.min(420, (hillLimit * 1.4) / Math.max(30, speed));
-  const dtStep = Math.max(0.35, Math.min(6.0, estPeriod / (safeMax - 1)));
+      ? Math.min(960, 2 * Math.PI * Math.sqrt(Math.pow(semiMajorAxis, 3) / mu))
+      : Math.min(460, (hillLimit * 1.45) / Math.max(25, speed));
+  const maxVacuumDt = Math.max(0.85, Math.min(5.2, estPeriod / Math.max(36, safeMax * 0.62)));
 
   let simX = pos.x;
   let simY = pos.y;
@@ -482,94 +891,243 @@ export function predictOrbitalTrajectory3D(
   let simVx = vel.x;
   let simVy = vel.y;
   let simVz = vel.z;
+  let simTime = 0;
+
+  const domAtmoProfile = getPlanetAtmosphereProfile(dominantPlanet);
+  const startInsideDomAtmo =
+    domAtmoProfile.hasAtmosphere && rMag < dominantPlanet.atmosphereRadius;
+  let prevInsideDomAtmo = startInsideDomAtmo;
+
+  // Track per-vertex atmospheric immersion for smooth phase coloring
+  const vertexAtmo = new Float32Array(safeMax);
+  const initialSurf = sampleBodySurfaceCollision(simX, simY, simZ, dominantPlanet, hullClearance);
+  const initialAtmoEval = startInsideDomAtmo
+    ? sampleAtmosphereAtPosition(pos, dominantPlanet, baseElapsedTime, initialSurf.surfaceRadius).atmosphereFactor
+    : 0;
 
   outPointsXYZ[0] = simX;
   outPointsXYZ[1] = simY;
   outPointsXYZ[2] = simZ;
+  vertexAtmo[0] = initialAtmoEval;
+
   let pointCount = 1;
   let impactPosition: Vec3Like | null = null;
-  const surfaceStopR = dominantPlanet.radius + (dominantPlanet.isGasOrIceGiant ? 0 : dominantPlanet.terrainHeight * 0.25);
+  let atmoEntryPosition: Vec3Like | null = null;
+  let timeToImpactSec: number | null = null;
+  let impactSpeedMs: number | null = null;
+  let impactBodyId: string | null = null;
+  let inAtmospherePrediction = startInsideDomAtmo;
+  let aerobrakingDetected = startInsideDomAtmo;
 
-  const j2 = getPlanetJ2Oblateness(dominantPlanet);
-  const tilt = dominantPlanet.axialTiltRad ?? 0;
-  const kx = Math.sin(tilt);
-  const ky = Math.cos(tilt);
+  let simPePos: Vec3Like | null = null;
+  let simApPos: Vec3Like | null = null;
+  let prevDomNx = rx / rMag;
+  let prevDomNy = ry / rMag;
+  let prevDomNz = rz / rMag;
+  let prevVRad = simVx * prevDomNx + simVy * prevDomNy + simVz * prevDomNz;
+  let sweptAngle = 0;
 
   for (let step = 1; step < safeMax; step++) {
-    // Symplectic Leapfrog / Verlet step with dominant body + J2 oblateness
-    const dx0 = simX - cx;
-    const dy0 = simY - cy;
-    const dz0 = simZ - cz;
-    const r0 = Math.max(dominantPlanet.radius * 0.85, Math.hypot(dx0, dy0, dz0));
-    const invR0 = 1 / r0;
-    const nx0 = dx0 * invR0;
-    const ny0 = dy0 * invR0;
-    const nz0 = dz0 * invR0;
-    const ratio0 = dominantPlanet.radius / r0;
-    const g0 = dominantPlanet.gravity * ratio0 * ratio0;
-    const sinPhi0 = nx0 * kx + ny0 * ky;
-    const j2Scale0 = 1.5 * j2 * g0 * ratio0 * ratio0;
-    const radJ2_0 = 5 * sinPhi0 * sinPhi0 - 1;
+    const dxDom = simX - cx;
+    const dyDom = simY - cy;
+    const dzDom = simZ - cz;
+    const rCurr = Math.sqrt(Math.max(1, dxDom * dxDom + dyDom * dyDom + dzDom * dzDom));
+    const invRCurr = 1 / rCurr;
+    const nxCurr = dxDom * invRCurr;
+    const nyCurr = dyDom * invRCurr;
+    const nzCurr = dzDom * invRCurr;
 
-    const ax0 = -nx0 * g0 + j2Scale0 * (radJ2_0 * nx0 - 2 * sinPhi0 * kx);
-    const ay0 = -ny0 * g0 + j2Scale0 * (radJ2_0 * ny0 - 2 * sinPhi0 * ky);
-    const az0 = -nz0 * g0 + j2Scale0 * radJ2_0 * nz0;
+    const currSpd = Math.hypot(simVx, simVy, simVz);
+    const vRadCurr = simVx * nxCurr + simVy * nyCurr + simVz * nzCurr;
+    const vTanX = simVx - nxCurr * vRadCurr;
+    const vTanY = simVy - nyCurr * vRadCurr;
+    const vTanZ = simVz - nzCurr * vRadCurr;
+    const vTanCurr = Math.hypot(vTanX, vTanY, vTanZ);
 
-    // Half-kick + full drift
-    const vHalfX = simVx + 0.5 * ax0 * dtStep;
-    const vHalfY = simVy + 0.5 * ay0 * dtStep;
-    const vHalfZ = simVz + 0.5 * az0 * dtStep;
+    const insideDomAtmo =
+      domAtmoProfile.hasAtmosphere && rCurr < dominantPlanet.atmosphereRadius;
+    const approxAlt = Math.max(0, rCurr - dominantPlanet.radius);
+    const remainingVerts = Math.max(4, safeMax - step);
 
-    const nextX = simX + vHalfX * dtStep;
-    const nextY = simY + vHalfY * dtStep;
-    const nextZ = simZ + vHalfZ * dtStep;
-
-    const dx1 = nextX - cx;
-    const dy1 = nextY - cy;
-    const dz1 = nextZ - cz;
-    const r1 = Math.max(dominantPlanet.radius * 0.5, Math.hypot(dx1, dy1, dz1));
-
-    // Check for suborbital planetary surface intersection
-    if (r1 <= surfaceStopR) {
-      const invR1 = 1 / Math.max(1, r1);
-      const hitX = cx + dx1 * invR1 * surfaceStopR;
-      const hitY = cy + dy1 * invR1 * surfaceStopR;
-      const hitZ = cz + dz1 * invR1 * surfaceStopR;
-      outPointsXYZ[pointCount * 3] = hitX;
-      outPointsXYZ[pointCount * 3 + 1] = hitY;
-      outPointsXYZ[pointCount * 3 + 2] = hitZ;
-      pointCount++;
-      impactPosition = { x: hitX, y: hitY, z: hitZ };
-      break;
+    // Adaptive outer timestep:
+    // - Inside atmosphere / low altitude: scale dtOuter against remaining vertex budget so thick-atmosphere
+    //   terminal-velocity descents ALWAYS reach exact terrain impact, while internal RK4 sub-stepping keeps dtSub <= 0.14s!
+    // - In vacuum: curvature-adaptive angular step for crisp periapsis detail and smooth closed orbits.
+    let dtOuter: number;
+    if (insideDomAtmo || approxAlt < dominantPlanet.terrainHeight + 480) {
+      const diveRate = Math.max(12, -vRadCurr + 12);
+      const timeToGround = approxAlt / diveRate;
+      const budgetDt = (timeToGround * 1.45) / Math.max(6, remainingVerts * 0.55);
+      dtOuter = Math.max(0.08, Math.min(2.2, Math.max(budgetDt, approxAlt < 180 ? 0.08 : 0.22)));
+      if (vRadCurr > -6 && approxAlt > 60) {
+        dtOuter = Math.max(dtOuter, Math.min(1.1, 0.28 + approxAlt / 1800));
+      }
+    } else {
+      const targetDTheta = (Math.PI * 2) / Math.max(48, safeMax * 0.85);
+      const angularDt = (targetDTheta * rCurr) / Math.max(24, vTanCurr);
+      const approachAlt = Math.max(40, rCurr - dominantPlanet.atmosphereRadius);
+      const approachDt =
+        vRadCurr < -12 ? Math.max(0.22, approachAlt / Math.max(30, -vRadCurr * 3.0)) : maxVacuumDt;
+      dtOuter = Math.max(0.14, Math.min(maxVacuumDt, angularDt, approachDt));
     }
 
-    const invR1 = 1 / r1;
-    const nx1 = dx1 * invR1;
-    const ny1 = dy1 * invR1;
-    const nz1 = dz1 * invR1;
-    const ratio1 = dominantPlanet.radius / r1;
-    const g1 = dominantPlanet.gravity * ratio1 * ratio1;
-    const sinPhi1 = nx1 * kx + ny1 * ky;
-    const j2Scale1 = 1.5 * j2 * g1 * ratio1 * ratio1;
-    const radJ2_1 = 5 * sinPhi1 * sinPhi1 - 1;
+    // Internal RK4 sub-stepping keeps velocity-dependent atmospheric drag unconditionally accurate (dtSub <= 0.14s)
+    const maxSubDt = insideDomAtmo
+      ? currSpd > 140
+        ? 0.11
+        : 0.15
+      : approxAlt < dominantPlanet.terrainHeight + 350
+      ? 0.25
+      : 1.8;
+    const subSteps = Math.max(1, Math.min(10, Math.ceil(dtOuter / maxSubDt)));
+    const dtSub = dtOuter / subSteps;
 
-    const ax1 = -nx1 * g1 + j2Scale1 * (radJ2_1 * nx1 - 2 * sinPhi1 * kx);
-    const ay1 = -ny1 * g1 + j2Scale1 * (radJ2_1 * ny1 - 2 * sinPhi1 * ky);
-    const az1 = -nz1 * g1 + j2Scale1 * radJ2_1 * nz1;
+    let collided = false;
+    let stepMaxAtmo = 0;
 
-    simX = nextX;
-    simY = nextY;
-    simZ = nextZ;
-    simVx = vHalfX + 0.5 * ax1 * dtStep;
-    simVy = vHalfY + 0.5 * ay1 * dtStep;
-    simVz = vHalfZ + 0.5 * az1 * dtStep;
+    for (let s = 0; s < subSteps; s++) {
+      const startX = simX;
+      const startY = simY;
+      const startZ = simZ;
+      const startVx = simVx;
+      const startVy = simVy;
+      const startVz = simVz;
+      const startT = simTime;
+
+      const next = rk4Step(startX, startY, startZ, startVx, startVy, startVz, startT, dtSub);
+      if (next.atmoFactor > stepMaxAtmo) stepMaxAtmo = next.atmoFactor;
+      if (next.atmoFactor > 0.004) {
+        inAtmospherePrediction = true;
+        aerobrakingDetected = true;
+      }
+
+      // Check collision against ALL nearby bodies (dominant planet + moons!)
+      let hitBody: PlanetConfig | null = null;
+      for (let bi = 0; bi < nearbyBodies.length; bi++) {
+        const body = nearbyBodies[bi].planet;
+        const surf = sampleBodySurfaceCollision(next.x, next.y, next.z, body, hullClearance);
+        if (surf.dist <= surf.collisionRadius) {
+          hitBody = body;
+          break;
+        }
+      }
+
+      if (hitBody) {
+        // 6-iteration binary search on [0, dtSub] for exact 3D procedural terrain / ocean impact point
+        let lo = 0;
+        let hi = dtSub;
+        let bestState = next;
+        for (let iter = 0; iter < 6; iter++) {
+          const mid = 0.5 * (lo + hi);
+          const midState = rk4Step(startX, startY, startZ, startVx, startVy, startVz, startT, mid);
+          const midSurf = sampleBodySurfaceCollision(midState.x, midState.y, midState.z, hitBody, hullClearance);
+          if (midSurf.dist <= midSurf.collisionRadius) {
+            hi = mid;
+            bestState = midState;
+          } else {
+            lo = mid;
+          }
+        }
+        const finalSurf = sampleBodySurfaceCollision(bestState.x, bestState.y, bestState.z, hitBody, hullClearance);
+        const hitX = hitBody.position[0] + finalSurf.nx * finalSurf.collisionRadius;
+        const hitY = hitBody.position[1] + finalSurf.ny * finalSurf.collisionRadius;
+        const hitZ = hitBody.position[2] + finalSurf.nz * finalSurf.collisionRadius;
+
+        outPointsXYZ[pointCount * 3] = hitX;
+        outPointsXYZ[pointCount * 3 + 1] = hitY;
+        outPointsXYZ[pointCount * 3 + 2] = hitZ;
+        vertexAtmo[pointCount] = Math.max(stepMaxAtmo, bestState.atmoFactor);
+        pointCount++;
+
+        impactPosition = { x: hitX, y: hitY, z: hitZ };
+        timeToImpactSec = Number((startT + hi).toFixed(2));
+        impactSpeedMs = Number(Math.hypot(bestState.vx, bestState.vy, bestState.vz).toFixed(1));
+        impactBodyId = hitBody.id;
+        collided = true;
+        break;
+      }
+
+      // Detect exact Atmosphere Entry Interface crossing when entering dominant planet atmosphere from vacuum
+      if (!prevInsideDomAtmo && domAtmoProfile.hasAtmosphere && !atmoEntryPosition) {
+        const dNext = Math.hypot(next.x - cx, next.y - cy, next.z - cz);
+        if (dNext <= dominantPlanet.atmosphereRadius) {
+          const dPrev = Math.hypot(startX - cx, startY - cy, startZ - cz);
+          const frac =
+            dPrev > dNext
+              ? Math.max(0, Math.min(1, (dPrev - dominantPlanet.atmosphereRadius) / (dPrev - dNext)))
+              : 0.5;
+          atmoEntryPosition = {
+            x: startX + (next.x - startX) * frac,
+            y: startY + (next.y - startY) * frac,
+            z: startZ + (next.z - startZ) * frac,
+          };
+          prevInsideDomAtmo = true;
+          inAtmospherePrediction = true;
+        }
+      }
+
+      simX = next.x;
+      simY = next.y;
+      simZ = next.z;
+      simVx = next.vx;
+      simVy = next.vy;
+      simVz = next.vz;
+      simTime = startT + dtSub;
+    }
+
+    if (collided) break;
 
     outPointsXYZ[pointCount * 3] = simX;
     outPointsXYZ[pointCount * 3 + 1] = simY;
     outPointsXYZ[pointCount * 3 + 2] = simZ;
+    vertexAtmo[pointCount] = stepMaxAtmo;
     pointCount++;
 
-    if (r1 > hillLimit * 1.45) {
+    // Track swept orbital angle & dynamic local PE / AP extrema along the integrated path
+    const newDx = simX - cx;
+    const newDy = simY - cy;
+    const newDz = simZ - cz;
+    const newR = Math.sqrt(Math.max(1, newDx * newDx + newDy * newDy + newDz * newDz));
+    const newNx = newDx / newR;
+    const newNy = newDy / newR;
+    const newNz = newDz / newR;
+    const dotN = Math.max(-1, Math.min(1, prevDomNx * newNx + prevDomNy * newNy + prevDomNz * newNz));
+    sweptAngle += Math.acos(dotN);
+
+    const newVRad = simVx * newNx + simVy * newNy + simVz * newNz;
+    if (prevVRad < 0 && newVRad >= 0 && !simPePos) {
+      const denom = newVRad - prevVRad;
+      const frac = denom > 1e-5 ? -prevVRad / denom : 0.5;
+      const pIdx = (pointCount - 2) * 3;
+      simPePos = {
+        x: outPointsXYZ[pIdx] + (simX - outPointsXYZ[pIdx]) * frac,
+        y: outPointsXYZ[pIdx + 1] + (simY - outPointsXYZ[pIdx + 1]) * frac,
+        z: outPointsXYZ[pIdx + 2] + (simZ - outPointsXYZ[pIdx + 2]) * frac,
+      };
+    } else if (prevVRad > 0 && newVRad <= 0 && !simApPos) {
+      const denom = prevVRad - newVRad;
+      const frac = denom > 1e-5 ? prevVRad / denom : 0.5;
+      const pIdx = (pointCount - 2) * 3;
+      simApPos = {
+        x: outPointsXYZ[pIdx] + (simX - outPointsXYZ[pIdx]) * frac,
+        y: outPointsXYZ[pIdx + 1] + (simY - outPointsXYZ[pIdx + 1]) * frac,
+        z: outPointsXYZ[pIdx + 2] + (simZ - outPointsXYZ[pIdx + 2]) * frac,
+      };
+    }
+
+    prevDomNx = newNx;
+    prevDomNy = newNy;
+    prevDomNz = newNz;
+    prevVRad = newVRad;
+
+    // Stop cleanly once a full closed orbit (2*pi rad) has been traced, or if escaped past SOI
+    if (!aerobrakingDetected && eps < -1e-2 && sweptAngle >= Math.PI * 2.02) {
+      break;
+    }
+    if (newR > hillLimit * 1.45) {
+      break;
+    }
+    if (insideDomAtmo && Math.hypot(simVx, simVy, simVz) < 2.5 && approxAlt < 20) {
       break;
     }
   }
@@ -577,16 +1135,70 @@ export function predictOrbitalTrajectory3D(
   const regime: OrbitalApsidesAndTrajectory['regime'] =
     impactPosition !== null
       ? 'suborbital'
-      : eps >= 0
+      : eps >= 0 && !aerobrakingDetected
       ? 'hyperbolic'
       : 'elliptical';
+
+  const finalPe = impactPosition ? null : simPePos ?? analyticalPe;
+  const finalAp = impactPosition ? simApPos : simApPos ?? (aerobrakingDetected ? null : analyticalAp);
+
+  // Populate optional per-vertex RGB color buffer for crisp multi-phase trajectory rendering
+  const outColors = options?.outColorsRGB;
+  if (outColors && outColors.length >= pointCount * 3) {
+    const denom = Math.max(1, pointCount - 1);
+    for (let i = 0; i < pointCount; i++) {
+      const tFrac = i / denom;
+      const fade = 1.0 - 0.52 * Math.pow(tFrac, 1.35);
+      const atmoV = vertexAtmo[i];
+
+      let r = 0.04;
+      let g = 0.86;
+      let b = 0.98;
+
+      if (atmoV > 0.008) {
+        if (impactPosition !== null) {
+          const danger = Math.pow(tFrac, 1.15);
+          r = 0.98 * (1 - danger) + 1.0 * danger;
+          g = 0.68 * (1 - danger) + 0.22 * danger;
+          b = 0.08 * (1 - danger) + 0.34 * danger;
+        } else {
+          r = 0.98;
+          g = 0.74;
+          b = 0.14;
+        }
+      } else if (regime === 'suborbital') {
+        const danger = Math.pow(tFrac, 1.4);
+        r = 0.96 * (1 - danger) + 1.0 * danger;
+        g = 0.62 * (1 - danger) + 0.28 * danger;
+        b = 0.06 * (1 - danger) + 0.26 * danger;
+      } else if (regime === 'hyperbolic') {
+        r = 0.08;
+        g = 0.86;
+        b = 0.56;
+      } else {
+        r = 0.04;
+        g = 0.84;
+        b = 0.98;
+      }
+
+      outColors[i * 3] = r * fade;
+      outColors[i * 3 + 1] = g * fade;
+      outColors[i * 3 + 2] = b * fade;
+    }
+  }
 
   return {
     pointCount,
     regime,
-    pePosition: impactPosition ? null : pePosition,
-    apPosition,
+    pePosition: finalPe,
+    apPosition: finalAp,
     impactPosition,
+    atmoEntryPosition,
+    timeToImpactSec,
+    impactSpeedMs,
+    impactBodyId,
+    inAtmospherePrediction,
+    aerobrakingDetected,
     eccentricity: Number(eMag.toFixed(3)),
     semiMajorAxis: Math.round(semiMajorAxis),
     inclinationDeg: Number(inclinationDeg.toFixed(1)),

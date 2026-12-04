@@ -87,6 +87,8 @@ export function fbm3D(
   return norm > 0 ? sum / norm : 0;
 }
 
+const RIDGED_4_INV_NORM = 1 / (0.55 + 0.55 * 0.48 + 0.55 * 0.48 * 0.48 + 0.55 * 0.48 * 0.48 * 0.48);
+
 export function ridged3D(
   x: number,
   y: number,
@@ -108,6 +110,9 @@ export function ridged3D(
     norm += amp;
     freq *= 2.12;
     amp *= 0.48;
+  }
+  if (octaves === 4) {
+    return sum * RIDGED_4_INV_NORM;
   }
   return norm > 0 ? sum / norm : 0;
 }

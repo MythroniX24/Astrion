@@ -104,6 +104,73 @@ export interface PlanetClimateProfile {
   habitabilityIndex: number; // 0..1
 }
 
+export type CloudPatternType =
+  | 'cumulus'
+  | 'cirrus'
+  | 'stratus'
+  | 'storm-bands'
+  | 'dust-veil'
+  | 'ash-plume';
+
+export interface CloudLayerSpec {
+  id: string;
+  name: string;
+  /** Lower bound of cloud deck above mean planet radius (meters) */
+  altitudeMin: number;
+  /** Upper bound of cloud deck above mean planet radius (meters) */
+  altitudeMax: number;
+  /** Cloud fraction 0..1 */
+  coverage: number;
+  /** Optical density 0..1 (influences visibility & turbulence inside cloud) */
+  density: number;
+  patternType: CloudPatternType;
+  color: string;
+  shadowColor: string;
+  /** Zonal wind speed of this cloud deck (m/s) */
+  windSpeedMs: number;
+  /** Wind bearing offset in radians */
+  windDirectionRad: number;
+  /** Atmospheric turbulence amplitude inside this layer (0..1) */
+  turbulence: number;
+  /** Procedural spatial frequency scale */
+  scale: number;
+}
+
+export interface PlanetaryAtmosphereProfile {
+  hasAtmosphere: boolean;
+  /** Human-readable atmospheric archetype derived from physics (e.g. 'Dense Volcanic Sulfur', 'Temperate Nitrogen-Oxygen', 'Airless Vacuum') */
+  categoryLabel: string;
+  compositionLabel: string;
+  /** Mean molar mass of atmospheric gas mixture (kg/mol, Earth ~0.02897, CO2 ~0.044, H2/He ~0.0023) */
+  molarMassKgMol: number;
+  /** Specific gas constant R_spec = R_universal / M (J / (kg·K)) */
+  specificGasConstant: number;
+  /** Ratio R_spec / R_Earth for acoustic speed of sound */
+  gasSpecificConstantRatio: number;
+  /** Adiabatic index gamma (Cp/Cv, ~1.4 for N2/O2/H2, ~1.29 for CO2/SO2) */
+  adiabaticGamma: number;
+  surfacePressureAtm: number;
+  /** Physical sea-level density rho_0 = P_0 / (R_spec * T_0) in kg/m^3 */
+  surfaceDensityKgM3: number;
+  surfaceTempK: number;
+  tropopauseTempK: number;
+  /** Hydrostatic scale height H = R_spec * T / g (simulation meters) */
+  scaleHeightMeters: number;
+  thicknessMeters: number;
+  rayleighColor: string;
+  hazeColor: string;
+  sunsetColor: string;
+  /** Chemistry-specific reentry ionization plasma color (N2/O2 orange-gold, CO2 crimson-amber, H2/CH4 cyan-violet) */
+  plasmaEntryColor: string;
+  cloudLayers: CloudLayerSpec[];
+  windBaseSpeedMs: number;
+  turbulenceIntensity: number; // 0..1
+  stormIntensity: number; // 0..1
+  hazeOpacity: number; // 0..1
+  /** Baseline near-surface meteorological visibility (meters) */
+  visibilityMeters: number;
+}
+
 export interface ShipStats {
   mass: number; // metric tonnes (influences F = m*a, rotational inertia & collision momentum)
   mainThrust: number; // kN main engine thrust force
@@ -177,6 +244,8 @@ export interface PlanetConfig {
   orbital?: OrbitalElements;
   physical?: PlanetPhysicalProfile;
   climate?: PlanetClimateProfile;
+  /** Procedurally generated planet-specific atmosphere, gas chemistry, winds, and multi-layer dynamic cloud profile */
+  atmosphereProfile?: PlanetaryAtmosphereProfile;
   /** Live 3D Keplerian orbital velocity vector (m/s) in world space, updated by stepOrbitalSystem */
   velocity?: [number, number, number];
 }
@@ -192,12 +261,30 @@ export interface PlanetarySystemConfig {
 export type ShipModuleId =
   | 'hull'
   | 'cockpit'
+  | 'leftWing'
+  | 'rightWing'
   | 'mainEngines'
   | 'secondaryEngines'
   | 'rcsThrusters'
+  | 'fuelSystem'
+  | 'electricalPower'
+  | 'shieldGenerator'
+  | 'weapons'
+  | 'sensorsTargeting'
+  | 'communications'
   | 'stabilizer'
   | 'flightControl'
   | 'landingGear';
+
+/**
+ * 5-Stage Visual & Structural Damage Progression:
+ * - Stage 0 (95..100%): Undamaged
+ * - Stage 1 (70..94%): Minor scratches and surface marks
+ * - Stage 2 (45..69%): Visible dents, damaged panels and localized discoloration
+ * - Stage 3 (20..44%): Broken panels, exposed internal sections, sparks/smoke, and degraded components
+ * - Stage 4 (0..19%): Severe structural damage, major component failure, and visible deformation/separation
+ */
+export type DamageStage = 0 | 1 | 2 | 3 | 4;
 
 export type ShipDamageLevel =
   | 'NOMINAL'
@@ -209,13 +296,24 @@ export type ShipDamageLevel =
 
 export interface ShipDamageHudSnapshot {
   overallLevel: ShipDamageLevel;
+  overallStage: DamageStage;
   disabled: boolean;
+  structuralIntegrityPct: number;
   canFieldRepair: boolean;
   fieldRepairCooldownSec: number;
   stationRepairActive: boolean;
   mainThrustPct: number;
   rcsAuthorityPct: number;
+  powerOutputPct: number;
+  shieldCapacityPct: number;
+  sensorReliabilityPct: number;
+  weaponEfficiencyPct: number;
+  portEnginePct: number;
+  starboardEnginePct: number;
+  fuelLeakActive: boolean;
+  criticalAlerts: string[];
   modules: Record<ShipModuleId, number>; // 0..100 health per module
+  moduleStages: Record<ShipModuleId, DamageStage>; // 0..4 visual/functional stage per module
   lastDamagedModule: ShipModuleId | null;
 }
 
@@ -332,6 +430,26 @@ export interface NearestPlanetHud {
   surfaceFrictionMu?: number;
   gearCompressionPct?: number;
   j2Oblateness?: number;
+  /** Local atmospheric static pressure (atm) */
+  pressureAtm?: number;
+  /** Dynamic aerodynamic pressure q = 0.5 * rho * v_rel^2 (kPa) */
+  dynamicPressureKpa?: number;
+  /** Local air density rho (kg/m^3) */
+  airDensityKgM3?: number;
+  /** Local ambient atmospheric temperature T(h) (Kelvin) */
+  ambientTempK?: number;
+  /** Local wind speed (m/s) */
+  windSpeedMs?: number;
+  /** Cloud immersion factor 0..1 when flying inside a dynamic cloud layer */
+  cloudImmersion?: number;
+  /** Active cloud layer name if flying inside clouds */
+  activeCloudLayerName?: string | null;
+  /** Effective visibility distance in current atmosphere/cloud layer (meters) */
+  visibilityMeters?: number;
+  /** Atmospheric category label (e.g. 'Temperate N2/O2', 'Airless Vacuum') */
+  atmosphereCategory?: string;
+  /** Structural hull pressure stress (0..1; >0.75 triggers pressure warning) */
+  pressureStress?: number;
 }
 
 export interface CombatEventBanner {
@@ -352,6 +470,9 @@ export interface HudSnapshot {
   visualBankDeg: number; // -90..90 dynamic visual banking readout
   atmospherePct: number; // 0..100 planetary atmospheric entry density
   reentryHeat: number; // 0..100 aerodynamic atmospheric entry heating
+  dynamicPressureKpa?: number; // live aerodynamic q in kPa
+  pressureStress?: number; // 0..1 structural pressure load ratio
+  cloudImmersion?: number; // 0..1 volumetric cloud penetration factor
   boostEnergy: number;
   isBoosting: boolean;
   weaponHeat: number;

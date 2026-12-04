@@ -142,12 +142,17 @@ export function buildSpaceStation(
   const mergedAccent = mergeNormalized(staticAccentParts);
   geometries.push(mergedHull, mergedTruss, mergedSolar, mergedAccent);
 
-  group.add(
-    new THREE.Mesh(mergedHull, hullMat),
-    new THREE.Mesh(mergedTruss, trussMat),
-    new THREE.Mesh(mergedSolar, solarMat),
-    new THREE.Mesh(mergedAccent, accentMat)
-  );
+  const addFrozenStaticMesh = (parent: THREE.Object3D, geom: THREE.BufferGeometry, mat: THREE.Material) => {
+    const m = new THREE.Mesh(geom, mat);
+    m.matrixAutoUpdate = false;
+    m.updateMatrix();
+    parent.add(m);
+  };
+
+  addFrozenStaticMesh(group, mergedHull, hullMat);
+  addFrozenStaticMesh(group, mergedTruss, trussMat);
+  addFrozenStaticMesh(group, mergedSolar, solarMat);
+  addFrozenStaticMesh(group, mergedAccent, accentMat);
 
   // 5. Dual Counter-Rotating Centrifuge Habitat Rings (each batched into 3 draw calls)
   const buildRingAssembly = (radius: number, tube: number, yPos: number) => {
@@ -168,19 +173,19 @@ export function buildSpaceStation(
     }
     const mergedRingHull = mergeNormalized(ringParts);
     geometries.push(mergedRingHull);
-    ringGroup.add(new THREE.Mesh(mergedRingHull, hullMat));
+    addFrozenStaticMesh(ringGroup, mergedRingHull, hullMat);
 
     const stripGeom = new THREE.TorusGeometry(radius - tube * 0.88, tube * 0.16, 6, 40);
     stripGeom.rotateX(Math.PI / 2);
     geometries.push(stripGeom);
-    ringGroup.add(new THREE.Mesh(stripGeom, windowMat));
+    addFrozenStaticMesh(ringGroup, stripGeom, windowMat);
 
     const spokeA = new THREE.BoxGeometry(radius * 2 - tube, 3.6, 3.6);
     const spokeB = new THREE.BoxGeometry(radius * 2 - tube, 3.6, 3.6);
     spokeB.rotateY(Math.PI / 2);
     const mergedSpokes = mergeNormalized([spokeA, spokeB]);
     geometries.push(mergedSpokes);
-    ringGroup.add(new THREE.Mesh(mergedSpokes, trussMat));
+    addFrozenStaticMesh(ringGroup, mergedSpokes, trussMat);
 
     group.add(ringGroup);
     return ringGroup;
@@ -188,6 +193,9 @@ export function buildSpaceStation(
 
   const upperRing = buildRingAssembly(46, 5.2, 16);
   const lowerRing = buildRingAssembly(36, 4.4, -18);
+
+  group.matrixAutoUpdate = false;
+  group.updateMatrix();
 
   const stationPos = new THREE.Vector3(...config.position);
 

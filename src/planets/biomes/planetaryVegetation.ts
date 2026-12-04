@@ -6,6 +6,7 @@ import {
 import type { PlanetConfig, QualityLevel } from '../../../shared/types/game';
 
 const _upAxis = new THREE.Vector3(0, 1, 0);
+const _xAxis = new THREE.Vector3(1, 0, 0);
 const _normal = new THREE.Vector3();
 const _tangentA = new THREE.Vector3();
 const _tangentB = new THREE.Vector3();
@@ -141,7 +142,7 @@ export class PlanetaryVegetationSystem {
     this.lastAnchorNormal.copy(_normal);
 
     // Construct stable local tangent frame on the planet sphere around camera sub-point
-    const refAxis = Math.abs(_normal.y) < 0.92 ? _upAxis : new THREE.Vector3(1, 0, 0);
+    const refAxis = Math.abs(_normal.y) < 0.92 ? _upAxis : _xAxis;
     _tangentA.crossVectors(refAxis, _normal).normalize();
     _tangentB.crossVectors(_normal, _tangentA).normalize();
 

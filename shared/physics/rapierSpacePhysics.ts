@@ -3,6 +3,7 @@ import { samplePlanetElevationOnly } from '../math/noise';
 import type { OrbitalState, PlanetConfig } from '../types/game';
 import { getPlanetJ2Oblateness } from './astrodynamicsEngine';
 import type { QuatLike, Vec3Like } from './flightPhysics';
+import { sampleAtmosphereAtPosition } from './planetaryAtmosphere';
 
 let rapierInitPromise: Promise<typeof RAPIER> | null = null;
 let rapierReady = false;
@@ -196,10 +197,22 @@ export interface NewtonianGravitySample {
   lavaThermalHazard: number; // 0..1 thermal radiation flux when flying low over volcanic magma rifts
   gasCrushFactor: number; // 0..1 deep atmospheric crush pressure on gas/ice giants
   inAtmosphere: boolean;
-  atmosphereFactor: number; // 0..1 exponential barometric density
+  hasAtmosphere: boolean;
+  atmosphereFactor: number; // 0..2.5 normalized barometric density for aerodynamics
+  pressureAtm: number; // local hydrostatic static pressure P(h) in atm
+  densityKgM3: number; // local ideal-gas density rho(h) in kg/m^3
   scaleHeightMeters: number; // physical hydrostatic atmospheric scale height H = R_spec * T / g
   ambientTempK: number; // local atmospheric temperature T(h) in Kelvin
   gasSpecificConstantRatio: number; // R_spec / R_Earth for acoustic speed of sound
+  adiabaticGamma: number; // gas Cp/Cv adiabatic index
+  windSpeedMs: number; // local wind speed magnitude (m/s)
+  cloudImmersion: number; // 0..1 volumetric cloud immersion inside cloud decks
+  activeCloudLayerName: string | null;
+  activeCloudColor: string;
+  visibilityMeters: number;
+  turbulenceAccel: Vec3Like; // organic in-cloud / storm turbulence acceleration (m/s^2)
+  plasmaEntryColor: string; // planet-chemistry reentry ionization plasma color
+  atmosphereCategory: string;
   surfaceFrictionMu: number; // local Coulomb kinetic friction coefficient mu_k
   mu: number; // standard gravitational parameter G*M = g_surface * R^2
   circularOrbitSpeed: number; // sqrt(mu / r)
@@ -311,10 +324,22 @@ export function evaluateCelestialFields(
   let lavaThermalHazard = 0;
   let gasCrushFactor = 0;
   let inAtmosphere = false;
+  let hasAtmosphere = false;
   let atmosphereFactor = 0;
+  let pressureAtm = 0;
+  let densityKgM3 = 0;
   let scaleHeightMeters = 240;
   let ambientTempK = 288;
   let gasSpecificConstantRatio = 1.0;
+  let adiabaticGamma = 1.4;
+  let windSpeedMs = 0;
+  let cloudImmersion = 0;
+  let activeCloudLayerName: string | null = null;
+  let activeCloudColor = '#ffffff';
+  let visibilityMeters = 999999;
+  let turbulenceAccel: Vec3Like = { x: 0, y: 0, z: 0 };
+  let plasmaEntryColor = '#ff8c2e';
+  let atmosphereCategory = 'Deep Space Vacuum';
   let surfaceFrictionMu = 0.36;
   let mu = 0;
   let circularOrbitSpeed = 0;
@@ -337,9 +362,12 @@ export function evaluateCelestialFields(
       dominantPlanet.biome === 'ice-giant';
     const hasLava = dominantPlanet.hasLava === true || dominantPlanet.biome === 'volcanic';
 
-    const rawRadius = isGasGiant
-      ? dominantPlanet.radius
-      : samplePlanetElevationOnly(
+    // Only evaluate multi-octave 3D simplex terrain noise when within low altitude of the planet's terrain envelope
+    // (above radius + terrainHeight + 650m, surface altitude & flight physics are completely unaffected by local ridge height!)
+    const nearTerrainEnvelope =
+      !isGasGiant && dominantDist < dominantPlanet.radius + dominantPlanet.terrainHeight + 650;
+    const rawRadius = nearTerrainEnvelope
+      ? samplePlanetElevationOnly(
           dominantNormal.x,
           dominantNormal.y,
           dominantNormal.z,
@@ -348,14 +376,15 @@ export function evaluateCelestialFields(
           dominantPlanet.biome,
           dominantPlanet.seed,
           false
-        );
+        )
+      : dominantPlanet.radius;
 
-    overOcean = !isGasGiant && dominantPlanet.hasOcean && rawRadius <= dominantPlanet.radius + 0.5;
+    overOcean = nearTerrainEnvelope && dominantPlanet.hasOcean && rawRadius <= dominantPlanet.radius + 0.5;
     surfaceRadius = dominantPlanet.hasOcean && !isGasGiant ? Math.max(dominantPlanet.radius, rawRadius) : rawRadius;
     surfaceAltitude = Math.max(0, dominantDist - surfaceRadius);
 
-    // Compute true 3D terrain slope normal when near the surface (< 180m)
-    if (!isGasGiant && !overOcean && surfaceAltitude < 180) {
+    // Compute true 3D terrain slope normal when near the surface (< 140m)
+    if (nearTerrainEnvelope && !overOcean && surfaceAltitude < 140) {
       terrainSlopeNormal = samplePlanetSlopeNormal(
         dominantNormal.x,
         dominantNormal.y,
@@ -393,58 +422,28 @@ export function evaluateCelestialFields(
     circularOrbitSpeed = Math.sqrt(mu / safeOrbitR);
     escapeVelocity = Math.sqrt((2 * mu) / safeOrbitR);
 
-    // Physical Atmospheric Gas Composition & Hydrostatic Scale Height H = (R_spec * T) / g
-    const baseTempK = dominantPlanet.climate?.meanTempK ?? (
-      hasLava ? 510 : dominantPlanet.biome === 'ice' || dominantPlanet.biome === 'frozen' ? 185 : 288
-    );
-    gasSpecificConstantRatio = isGasGiant
-      ? 1.75 // low molecular mass H2/He atmosphere -> high R_spec & acoustic speed
-      : hasLava || dominantPlanet.biome === 'desert'
-      ? 0.78 // CO2/SO2 heavy atmosphere -> lower R_spec
-      : 1.0; // N2/O2 standard
-
-    const atmoThickness = Math.max(120, dominantPlanet.atmosphereRadius - dominantPlanet.radius);
-    const scaleDecayExponent = Math.max(
-      1.85,
-      Math.min(
-        5.2,
-        3.1 * (dominantPlanet.gravity / 32.0) * (288.0 / Math.max(60, baseTempK * gasSpecificConstantRatio))
-      )
-    );
-    scaleHeightMeters = Math.round(atmoThickness / scaleDecayExponent);
-
-    if (dominantDist < dominantPlanet.atmosphereRadius) {
-      inAtmosphere = true;
-      const altRatio = Math.max(0, Math.min(1, surfaceAltitude / atmoThickness));
-      // Tropospheric adiabatic lapse rate: temperature cools with altitude toward tropopause
-      ambientTempK = Math.max(50, Math.round(baseTempK * (1 - 0.28 * altRatio)));
-      const barometric = Math.exp(-altRatio * scaleDecayExponent);
-      const edgeTaper = Math.max(0, 1 - Math.pow(altRatio, 2.4));
-      atmosphereFactor = Math.max(
-        0,
-        Math.min(1, barometric * edgeTaper * Math.min(1.25, dominantPlanet.atmosphereDensity))
-      );
-
-      // Atmosphere is stationary relative to the planetary surface frame (zero phantom sideways crosswind),
-      // while retaining radial thermal updrafts over molten volcanic fissures and deep gas-giant buoyancy.
-      const gust = Math.sin(elapsedTime * 1.3 + dominantNormal.y * 9.0) * 0.5 + 0.5;
-      if (hasLava) {
-        // Hot thermal updrafts rising radially from volcanic calderas
-        const updraft = 2.8 * atmosphereFactor * gust;
-        wx += dominantNormal.x * updraft;
-        wy += dominantNormal.y * updraft;
-        wz += dominantNormal.z * updraft;
-      }
-      if (isGasGiant && gasCrushFactor > 0.05) {
-        // Dense superheated lower-atmosphere buoyant updraft & turbulence
-        const buoyantUp = gasCrushFactor * (dominantPlanet.gravity * 1.45 + 18 * gust);
-        wx += dominantNormal.x * buoyantUp;
-        wy += dominantNormal.y * buoyantUp;
-        wz += dominantNormal.z * buoyantUp;
-      }
-    } else {
-      ambientTempK = Math.round(baseTempK * 0.72);
-    }
+    // Planet-specific procedural atmosphere, hydrostatic pressure/density, winds & multi-layer cloud sampling
+    const atmoSample = sampleAtmosphereAtPosition(pos, dominantPlanet, elapsedTime, surfaceRadius);
+    hasAtmosphere = atmoSample.hasAtmosphere;
+    inAtmosphere = atmoSample.inAtmosphere;
+    atmosphereFactor = atmoSample.atmosphereFactor;
+    pressureAtm = atmoSample.pressureAtm;
+    densityKgM3 = atmoSample.densityKgM3;
+    scaleHeightMeters = atmoSample.scaleHeightMeters;
+    ambientTempK = atmoSample.ambientTempK;
+    gasSpecificConstantRatio = atmoSample.gasSpecificConstantRatio;
+    adiabaticGamma = atmoSample.adiabaticGamma;
+    wx = atmoSample.windVelocity.x;
+    wy = atmoSample.windVelocity.y;
+    wz = atmoSample.windVelocity.z;
+    windSpeedMs = atmoSample.windSpeedMs;
+    cloudImmersion = atmoSample.cloudImmersion;
+    activeCloudLayerName = atmoSample.activeCloudLayerName;
+    activeCloudColor = atmoSample.activeCloudColor;
+    visibilityMeters = atmoSample.visibilityMeters;
+    turbulenceAccel = atmoSample.turbulenceAccel;
+    plasmaEntryColor = atmoSample.plasmaEntryColor;
+    atmosphereCategory = atmoSample.categoryLabel;
 
     // Evaluate Vis-Viva specific orbital energy, angular momentum & eccentricity in planet-local inertial frame
     const relVx = vel ? vel.x : 0;
@@ -481,12 +480,12 @@ export function evaluateCelestialFields(
       }
     }
 
-    // Aerodynamic stagnation heating from relative atmospheric airspeed
+    // Aerodynamic stagnation heating from relative atmospheric airspeed (STRICTLY 0 on airless worlds!)
     const airVx = vel ? vel.x - wx : 0;
     const airVy = vel ? vel.y - wy : 0;
     const airVz = vel ? vel.z - wz : 0;
     const airSpeed = Math.hypot(airVx, airVy, airVz);
-    if (inAtmosphere && airSpeed > 140) {
+    if (hasAtmosphere && inAtmosphere && atmosphereFactor > 0.002 && airSpeed > 140) {
       const vRatio = Math.max(0, (airSpeed - 140) / 210);
       const rawHeat = Math.sqrt(atmosphereFactor) * Math.pow(vRatio, 1.85) * 1.35;
       reentryHeat = Math.max(0, Math.min(1, rawHeat));
@@ -535,10 +534,22 @@ export function evaluateCelestialFields(
     lavaThermalHazard,
     gasCrushFactor,
     inAtmosphere,
+    hasAtmosphere,
     atmosphereFactor,
+    pressureAtm,
+    densityKgM3,
     scaleHeightMeters,
     ambientTempK,
     gasSpecificConstantRatio,
+    adiabaticGamma,
+    windSpeedMs,
+    cloudImmersion,
+    activeCloudLayerName,
+    activeCloudColor,
+    visibilityMeters,
+    turbulenceAccel,
+    plasmaEntryColor,
+    atmosphereCategory,
     surfaceFrictionMu,
     mu,
     circularOrbitSpeed,
